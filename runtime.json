@@ -1,8 +1,9 @@
 {
- "runtime": 1,
+ "runtime": 2,
  "imports": [
   "PIL",
   "av",
+  "base64",
   "csv",
   "ctypes",
   "dataclasses",
@@ -11,6 +12,7 @@
   "faster_whisper",
   "hashlib",
   "html",
+  "http",
   "importlib",
   "io",
   "json",
@@ -25,6 +27,7 @@
   "pystray",
   "queue",
   "re",
+  "secrets",
   "sherpa_onnx",
   "shutil",
   "soundcard",
@@ -45,3 +48,4 @@
   "zipfile"
  ]
 }
+
