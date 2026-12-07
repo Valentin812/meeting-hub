@@ -11,7 +11,7 @@ permissions:
 jobs:
   exe:
     name: MeetingHub.exe + installer (Python 3.12), tested on a virtual sound card
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: LABSN/sound-ci-helpers@v1
@@ -139,7 +139,11 @@ jobs:
           Stop-Process -Id $tone.Id -ErrorAction SilentlyContinue
           $j = Get-Content "$data\record_test.json" -Encoding utf8 | ConvertFrom-Json
           Write-Output "::notice title=exe record_test::duration=$($j.duration) system_peak=$($j.system_peak)"
-          if ($j.system_peak -lt 1000) { throw "computer sound was not recorded" }
+          if ($j.system_peak -lt 1000) {
+            $r | Write-Output
+            $j | ConvertTo-Json -Depth 5 | Write-Output
+            throw "computer sound was not recorded"
+          }
           if ([math]::Abs($j.duration - 4) -gt 0.5) { throw "wrong duration" }
           if (Test-Path "$env:LOCALAPPDATA\Programs\Meeting Hub\recordings") { throw "data written next to the program instead of the user profile" }
 
