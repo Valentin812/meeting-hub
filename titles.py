@@ -100,7 +100,7 @@ def apply_initial_name(wav):
         meta = {}
     if meta.get("title_by_user") or meta.get("imported"):
         return ""
-    if meta.get("title") and meta.get("title_source") in (None, "", "ai"):
+    if meta.get("title") and meta.get("title_source") in (None, "", "ai", "calendar"):
         return ""                                   # уже есть настоящее название (от ИИ или заданное раньше)
     name, source = from_window(meta.get("window"), meta.get("meeting")), "window"
     if not name:
@@ -143,4 +143,3 @@ def backfill(folder):
             after = before
         done += 1 if after != before else 0
     return done
-
