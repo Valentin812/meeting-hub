@@ -583,15 +583,18 @@ class App(MainWindow):
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     return
-                if meta.get("title_by_user") or not Path(wav).exists():
+                if meta.get("title_by_user"):
                     return
                 fields = dict(event)
                 fields.update(title_auto=True, title_source="calendar")
-                importer.write_meta(wav, fields)
                 if self.recorder is not None and self.recorder.stem == recording_id:
+                    self.recorder.meta.update(fields)
+                    self.recorder._write_meta()
                     self.last_event_text = "Тема встречи взята из Google Calendar: " + event["title"]
                     self.refresh_records()
                     self.refresh_status()
+                elif Path(wav).exists():
+                    importer.write_meta(wav, fields)
 
             self._ui_calls.put((apply_title, ()))
 
