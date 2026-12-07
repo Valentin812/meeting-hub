@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 33937)
-Total output lines: 2453
-
 # -*- coding: utf-8 -*-
 """Meeting Hub — сам замечает онлайн-встречи, записывает, расшифровывает и готовит итоги."""
 import tkinter as tk
@@ -510,7 +507,1441 @@ class App(MainWindow):
             self.prompt.set_text("Это встреча?", f"{what}.\nВопрос закроется через {left} с.")
         elif kind == ENDING:
             self.prompt.set_text("Встреча закончилась?",
-                              …19937 tokens truncated…    messagebox.showinfo("Обучение", "Сначала выберите строку журнала.")
+                                 f"Окно встречи закрыто и микрофон свободен.\nЗавершу режим встречи через {left} с.")
+
+    def load_settings(self):
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self):
+        try:
+            self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            self.log.warning("settings not saved: %s", e)
+
+    def connect_google_calendar(self, client_id, status_label):
+        client_id = (client_id or "").strip()
+        if not client_id:
+            messagebox.showinfo("Google Calendar", "Сначала укажите OAuth Client ID типа Desktop app.", parent=self.root)
+            return
+        self.settings["google_calendar_client_id"] = client_id
+        self.save_settings()
+        self.google_calendar.client_id = client_id
+        status_label.config(text="Открою Google для подтверждения доступа…")
+
+        def worker():
+            try:
+                self.google_calendar.connect()
+                message = "Google Calendar подключён. Буду брать тему подходящего события при начале записи."
+                ok = True
+            except google_calendar.CalendarError as e:
+                message, ok = str(e), False
+            self._ui_calls.put((self._google_calendar_connected, (status_label, message, ok)))
+
+        threading.Thread(target=worker, name="google-calendar-oauth", daemon=True).start()
+
+    def _google_calendar_connected(self, status_label, message, ok):
+        try:
+            status_label.config(text="Подключено" if ok else message)
+        except Exception:
+            pass
+        if ok:
+            self.last_event_text = "Google Calendar подключён."
+        else:
+            messagebox.showerror("Google Calendar", message, parent=self.root)
+        self.refresh_status()
+
+    def disconnect_google_calendar(self, status_label):
+        try:
+            self.google_calendar.disconnect()
+            status_label.config(text="Не подключено")
+            self.last_event_text = "Google Calendar отключён."
+            self.refresh_status()
+        except google_calendar.CalendarError as e:
+            messagebox.showerror("Google Calendar", str(e), parent=self.root)
+
+    def _sync_google_calendar_title(self, wav):
+        if not self.google_calendar.connected or not self.google_calendar.client_id:
+            return
+        recording_id = Path(wav).stem
+
+        def worker():
+            try:
+                event = self.google_calendar.event_near()
+            except google_calendar.CalendarError as e:
+                self.log.info("Google Calendar lookup skipped: %s", e)
+                return
+            if not event:
+                return
+
+            def apply_title():
+                try:
+                    meta_path = Path(wav).with_suffix(".json")
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return
+                if meta.get("title_by_user") or not Path(wav).exists():
+                    return
+                fields = dict(event)
+                fields.update(title_auto=True, title_source="calendar")
+                importer.write_meta(wav, fields)
+                if self.recorder is not None and self.recorder.stem == recording_id:
+                    self.last_event_text = "Тема встречи взята из Google Calendar: " + event["title"]
+                    self.refresh_records()
+                    self.refresh_status()
+
+            self._ui_calls.put((apply_title, ()))
+
+        threading.Thread(target=worker, name="google-calendar-event", daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Расшифровка записей
+    # ------------------------------------------------------------------
+    def make_asr_engine(self):
+        """Движок распознавания по настройкам: GigaAM с запасным Whisper или только Whisper."""
+        folder = self.data_dir / "models"
+        local = tr_mod.LocalWhisper(folder, size=self.settings.get("whisper_model", tr_mod.DEFAULT_MODEL))
+        if self.settings.get("asr_engine", "gigaam") == "gigaam":
+            import gigaam
+            local = gigaam.GigaAMWithFallback(gigaam.GigaAM(folder), local, notify=self._gigaam_fallback)
+        return local
+
+    # ------------------------------------------------------------------
+    # Голосовой ввод: сочетание клавиш → говорите → сочетание ещё раз → текст там, где курсор
+    # ------------------------------------------------------------------
+    def setup_dictation(self):
+        old = getattr(self, "hotkey", None)
+        if old is not None:
+            old.stop()
+            self.hotkey = None
+        if not dictation.supported() or not self.settings.get("dictation_enabled", True):
+            return
+        combo = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
+        put = self._ui_calls.put
+        try:
+            self.hotkey = dictation.HotkeyListener(combo, lambda: put((self.toggle_dictation, ()))).start()
+            self.dictation_status = f"работает: {combo}"
+            self._hotkey_tries = 0
+            self._journal_note("Голосовой ввод включён", combo, "auto")
+        except Exception as e:
+            self.hotkey = None
+            self.dictation_status = f"не работает: {e}"
+            self.log.warning("Голосовой ввод: %s: %s", combo, e)
+            tries = getattr(self, "_hotkey_tries", 0)
+            if tries < 6 and "занято" in str(e):       # после обновления старая копия ещё держит сочетание
+                self._hotkey_tries = tries + 1
+                self.root.after(5000, self.setup_dictation)
+                return
+            self._hotkey_tries = 0
+            self._journal_note("Голосовой ввод не включён", f"{combo}: {e}", "auto")
+
+    def toggle_dictation(self):
+        self.log.info("Голосовой ввод: нажато сочетание")
+        cap = getattr(self, "dictation_cap", None)
+        try:
+            if cap is None:
+                self._journal_note("Голосовой ввод: нажато сочетание", "запись с микрофона", "user")
+                self._start_dictation()
+            else:
+                self._journal_note("Голосовой ввод: нажато сочетание", "распознаю и вставляю", "user")
+                self._finish_dictation()
+        except Exception as e:
+            self.log.exception("Голосовой ввод")
+            self.dictation_cap = None
+            self._journal_note("Голосовой ввод: ошибка", f"{type(e).__name__}: {e}", "auto")
+            self.toast(f"Голосовой ввод: ошибка — {e}", seconds=10)
+
+    def _start_dictation(self):
+        try:
+            backend = rec_mod.AutoBackend()
+        except Exception as e:
+            self.toast(f"Голосовой ввод: микрофон недоступен ({e})", seconds=8)
+            return
+        self.dictation_hwnd = dictation.foreground_window()
+        self.dictation_cap = dictation.MicCapture(backend).start()
+        combo = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
+        self.dictation_toast = self.toast(f"🎙 Говорите… Нажмите {combo} ещё раз — текст вставится, где курсор.",
+                                          seconds=dictation.MAX_SEC + 5)
+        if self.tray is not None:
+            self.tray.notify("Говорите — нажмите сочетание ещё раз, чтобы вставить текст.", "Голосовой ввод")
+
+        def watch():
+            cap = getattr(self, "dictation_cap", None)
+            if cap is None:
+                return
+            if cap.full:                                  # слишком долго — заканчиваем сами
+                self._finish_dictation()
+            else:
+                self.root.after(500, watch)
+        self.root.after(500, watch)
+
+    def _finish_dictation(self):
+        cap, self.dictation_cap = self.dictation_cap, None
+        hwnd = getattr(self, "dictation_hwnd", None)
+        t = getattr(self, "dictation_toast", None)
+        if t is not None:
+            try:
+                t.destroy()
+            except tk.TclError:
+                pass
+        language = None if self.settings.get("language", "ru") == "auto" else self.settings.get("language", "ru")
+
+        def work():
+            text, err = "", ""
+            try:
+                samples = cap.stop()
+                engine = getattr(self, "_dictation_engine", None)
+                if engine is None:
+                    engine = self._dictation_engine = self.make_asr_engine()
+                text = dictation.transcribe(engine, samples, language)
+                mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
+                if text and mode in dictation.PROMPTS:
+                    self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
+                    try:
+                        answer = self.llm_router().stream(dictation.ai_messages(mode, text), lambda _t: None,
+                                                          meeting="голосовой ввод")
+                        text = dictation.accept_ai(text, answer, mode)
+                    except Exception as e:                 # ИИ недоступен — вставляем как распознано
+                        self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
+            except Exception as e:
+                self.log.exception("Голосовой ввод")
+                err = str(e)
+
+            def done():
+                if err:
+                    self._journal_note("Голосовой ввод: ошибка", err, "auto")
+                    self.toast("Голосовой ввод: " + err, seconds=8)
+                elif text:
+                    try:
+                        dictation.paste(self.root, text, hwnd)
+                    except Exception as e:
+                        self.log.exception("Вставка текста")
+                        self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
+            self._ui_calls.put((done, ()))
+        threading.Thread(target=work, name="dictation", daemon=True).start()
+
+    def transcribe_queue(self):
+        if getattr(self, "tq", None) is None:
+            self.tq = tr_mod.TranscriptionQueue(
+                self.make_asr_engine, language=self.settings.get("language", "ru"), log=self.log,
+                on_done=lambda key, st: self._ui_calls.put((self._transcribed, (key, st))))
+        return self.tq
+
+    def llm_router(self, model=None):
+        """Куда идут итоги и чат: GigaChat через посредника, если включён и есть код доступа, иначе Ollama."""
+        import gigachat
+        s = self.settings
+        local = (model or s.get("ollama_model") or DEFAULT_MODEL).strip()
+        code = (s.get("giga_code") or "").strip()
+        mask = bool(s.get("privacy_mask", True))
+        sig = (code, s.get("giga_proxy_url"), s.get("giga_model"), local, bool(s.get("giga_enabled")), mask,
+               s.get("kanban_token"), s.get("crm_password"), s.get("crm_login"))
+        if getattr(self, "_router_sig", None) != sig or getattr(self, "_router", None) is None:
+            client = self.giga_client() if s.get("giga_enabled") and self.giga_pass_available() else None
+            self._router = gigachat.LlmRouter(local, client, s.get("giga_model") or gigachat.DEFAULT_MODEL,
+                                              notify=self._giga_fallback, mask=mask, log=self._giga_logged)
+            self._router_sig = sig
+        return self._router
+
+    def _giga_logged(self, meeting, what, chars, masked, ok, error=""):
+        self.cloud_log.add("GigaChat", meeting, what, chars, masked, ok, error)
+
+    def privacy_words(self):
+        return privacy.parse_words(self.settings.get("privacy_words", ""))
+
+    def is_confidential(self, wav):
+        return privacy.wav_confidential(wav, self.privacy_words())
+
+    def toggle_confidential(self, wav):
+        now = not self.is_confidential(wav)
+        privacy.set_confidential(wav, now)
+        self._journal_note("Встреча помечена как конфиденциальная" if now else "Пометка «Конфиденциально» снята",
+                           Path(wav).stem, "user")
+        self.refresh_records()
+        self.show_meeting(wav, force=True)
+
+    def _giga_fallback(self, reason):
+        self._ui_calls.put((lambda: self._journal_note(
+            "GigaChat недоступен", f"{reason}. Использую локальную модель.", "auto"), ()))
+
+    def giga_pass_available(self, code=None):
+        """GigaChat пускает по коду доступа, по подключённому Канбану или по входу в CRM — что-то одно."""
+        code = self.settings.get("giga_code") if code is None else code
+        return bool((code or "").strip() or self.settings.get("kanban_token") or self.crm_configured())
+
+    def giga_client(self, code=None, timeout=180):
+        import gigachat
+        s = self.settings
+        code = s.get("giga_code") if code is None else code
+        crm = (lambda: self.crm_client().session_token()) if self.crm_configured() else None
+        return gigachat.ProxyClient(code, s.get("giga_proxy_url") or gigachat.PROXY_URL, timeout=timeout,
+                                    kanban_token=s.get("kanban_token") or "", crm_token=crm)
+
+    def check_giga(self, code, parent=None):
+        def worker():
+            try:
+                msg = self.giga_client(code, timeout=30).check()
+                show = messagebox.showinfo
+            except Exception as e:
+                msg, show = f"Не получилось: {e}", messagebox.showwarning
+            self._ui_calls.put((lambda: show("GigaChat", msg, parent=parent or self.root), ()))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _gigaam_fallback(self, reason):
+        """Из потока расшифровки: GigaAM не сработала, дальше — Whisper."""
+        self._ui_calls.put((lambda: self._journal_note(
+            "GigaAM недоступна", f"{reason}. Расшифровываю моделью Whisper.", "auto"), ()))
+
+    CATCH_UP_DAYS = 3
+
+    def catch_up_transcription(self):
+        """Свежие записи без расшифровки (восстановленные после закрытия программы, пропущенные при обновлении)
+        ставятся в очередь сами, если включена автоматическая расшифровка. Каждая запись — один раз за запуск."""
+        try:
+            if getattr(self, "_catchup_job", None) is not None:
+                self.root.after_cancel(self._catchup_job)
+            self._catchup_job = self.root.after(15 * 60 * 1000, self.catch_up_transcription)
+            if not self.auto_transcribe.get() or self.recorder is not None or self.detector.blocks_analysis:
+                return
+            if not tr_mod.LocalWhisper.available()[0]:
+                return
+            tried = self.__dict__.setdefault("_catchup_tried", set())
+            limit = time.time() - self.CATCH_UP_DAYS * 86400
+            todo = []
+            for it in rec_mod.list_recordings(self.rec_folder):
+                p = it["path"]
+                if str(p) in tried:
+                    continue
+                if tr_mod.has_transcript(p):               # расшифровка есть, итогов нет — тоже догоняем
+                    try:
+                        recent = p.with_suffix(".transcript.json").stat().st_mtime >= limit
+                    except OSError:
+                        recent = False
+                    if self.auto_summary.get() and recent and not self.summary_path(p).exists():
+                        tried.add(str(p))
+                        self.request_summary(p, automatic=True)
+                    continue
+                if it.get("audio_deleted"):
+                    continue
+                try:
+                    if p.stat().st_mtime < limit or (it.get("duration_sec") or 0) < 20:
+                        continue
+                except OSError:
+                    continue
+                todo.append(p)
+            if not todo:
+                return
+            tried.update(str(p) for p in todo)
+            q = self.transcribe_queue()
+            q.set_paused(self.detector.blocks_analysis)
+            added = [p for p in todo if q.add(p)]
+            if added:
+                self._journal_note("Расшифровка поставлена в очередь", f"Записи без расшифровки: {len(added)}", "auto")
+                self.refresh_records()
+                self.refresh_status()
+        except Exception:
+            self.log.exception("Догоняющая расшифровка")
+
+    def transcribe_files(self, paths, force=False):
+        ok, why = tr_mod.LocalWhisper.available()
+        if not ok:
+            messagebox.showerror("Расшифровка", why, parent=self.root)
+            return
+        q = self.transcribe_queue()
+        q.set_paused(self.auto_pause.get() and self.detector.blocks_analysis)
+        added = [p for p in paths if q.add(p)]
+        if added:
+            self._journal_note("Расшифровка поставлена в очередь", f"Файлов: {len(added)}", "user")
+        self.refresh_records()
+        self.refresh_status()
+
+    @staticmethod
+    def summary_path(wav):
+        wav = Path(wav)
+        return wav.with_name(wav.stem + ".summary.json")
+
+    def make_protocol(self, wav, notify=""):
+        try:
+            path = report_mod.write_protocol(wav)
+        except Exception:
+            self.log.exception("Протокол не создан")
+            return None
+        try:
+            # Основной протокол — документ Word: открывается в Word, его удобно править и пересылать.
+            path = report_mod.write_docx(wav) or path
+        except Exception:
+            self.log.exception("Протокол Word не создан, остаётся HTML")
+        if path is not None:
+            self._journal_note("Протокол готов", path.name, "auto", file=path.name)
+            if notify:
+                self.toast(notify, path)
+            if self.settings.get("kanban_token") and self.settings.get("kanban_auto", True):
+                self.kanban_push(wav)
+            if self.crm_configured() and self.settings.get("crm_auto", True):
+                self.crm_push(wav)
+        self.refresh_records()
+        return path
+
+    # ------------------------------------------------------------------
+    # Канбан: отправка встреч во вкладку «Встречи»
+    # ------------------------------------------------------------------
+    def kanban_status_text(self):
+        if not self.settings.get("kanban_token"):
+            return "Не подключён."
+        return "Подключён: " + (self.settings.get("kanban_email") or "аккаунт Канбана")
+
+    def kanban_push(self, wav, manual=False):
+        token = self.settings.get("kanban_token")
+        if not token:
+            return
+        if self.is_confidential(wav):
+            if manual:
+                messagebox.showinfo("Канбан", "Встреча помечена как конфиденциальная и в Канбан не отправляется. "
+                                    "Снимите пометку в меню «Ещё», если это нужно.", parent=self.root)
+            return
+        import kanban_sync
+        with_text = bool(self.settings.get("kanban_transcript", False))
+
+        def work():
+            try:
+                kanban_sync.push(token, wav, with_transcript=with_text)
+                self.cloud_log.add("Канбан", Path(wav).stem,
+                                   "итоги, задачи и расшифровка" if with_text else "итоги и задачи")
+                note = ("Встреча отправлена в Канбан", Path(wav).stem)
+            except kanban_sync.KanbanError as e:
+                self.cloud_log.add("Канбан", Path(wav).stem, "итоги и задачи", ok=False, error=str(e))
+                note = ("Канбан: встреча не отправлена", str(e))
+            except Exception as e:
+                self.log.exception("Отправка в Канбан")
+                note = ("Канбан: встреча не отправлена", f"{type(e).__name__}: {e}")
+            ok = note[0].startswith("Встреча")
+
+            def done():
+                self._journal_note(note[0], note[1], "user" if manual else "auto")
+                if manual:
+                    (messagebox.showinfo if ok else messagebox.showwarning)(
+                        "Канбан", "Встреча отправлена во вкладку «Встречи»." if ok else note[1], parent=self.root)
+            self._ui_calls.put((done, ()))
+        threading.Thread(target=work, name="kanban-push", daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # CRM «Этажи»: протоколы встреч (правила те же, что для Канбана)
+    # ------------------------------------------------------------------
+    def crm_configured(self):
+        s = self.settings
+        return bool(s.get("crm_login") and s.get("crm_password"))
+
+    def crm_base(self):
+        """Адрес CRM: свой (если вписан в настройках) → полученный с сервера → встроенный."""
+        import crm_sync
+        s = self.settings
+        return crm_sync.normalize_url(s.get("crm_url") or s.get("crm_url_remote") or crm_sync.DEFAULT_URL)
+
+    def crm_rediscover(self):
+        """Адрес мог поменяться: спросить актуальный у нашего сервера. True — адрес новый, стоит повторить."""
+        import crm_sync
+        if self.settings.get("crm_url"):
+            return False                                  # адрес вписан вручную — не трогаем
+        new = crm_sync.discover_url()
+        if new and new != self.crm_base():
+            self.settings["crm_url_remote"] = new
+            self._crm = None
+            self._ui_calls.put((self.save_settings, ()))
+            self._ui_calls.put((lambda: self._journal_note("CRM: новый адрес", new, "auto"), ()))
+            return True
+        return False
+
+    def crm_client(self):
+        import crm_sync
+        s = self.settings
+        key = (self.crm_base(), s.get("crm_product"), s.get("crm_login"), s.get("crm_password"))
+        if getattr(self, "_crm_key", None) != key or getattr(self, "_crm", None) is None:
+            self._crm = crm_sync.Client(self.crm_base(), s.get("crm_product"), s.get("crm_login"),
+                                        crm_sync.unprotect_password(s.get("crm_password")))
+            self._crm_key = key
+        return self._crm
+
+    def crm_push(self, wav, manual=False):
+        import crm_sync
+        if not self.crm_configured():
+            return
+        if self.is_confidential(wav):
+            if manual:
+                messagebox.showinfo("CRM", "Встреча помечена как конфиденциальная и в CRM не отправляется.",
+                                    parent=self.root)
+            return
+        if not crm_sync.ready():
+            if manual:
+                messagebox.showinfo("CRM", "Загрузка протоколов в CRM ещё не настроена: нужно описание запроса "
+                                    "API протоколов. Вход в CRM можно проверить в настройках.", parent=self.root)
+            return
+        with_text = bool(self.settings.get("kanban_transcript", False))
+
+        def work():
+            try:
+                try:
+                    crm_sync.push(self.crm_client(), wav, with_transcript=with_text)
+                except crm_sync.CrmError as e:
+                    if not (crm_sync.address_problem(e) and self.crm_rediscover()):
+                        raise
+                    crm_sync.push(self.crm_client(), wav, with_transcript=with_text)   # по новому адресу
+                self.cloud_log.add("CRM", Path(wav).stem, "итоги, задачи и расшифровка" if with_text else "итоги и задачи")
+                note = ("Протокол отправлен в CRM", Path(wav).stem)
+            except crm_sync.CrmError as e:
+                self.cloud_log.add("CRM", Path(wav).stem, "итоги и задачи", ok=False, error=str(e))
+                note = ("CRM: протокол не отправлен", str(e))
+            except Exception as e:
+                self.log.exception("Отправка в CRM")
+                note = ("CRM: протокол не отправлен", f"{type(e).__name__}: {e}")
+            ok = note[0].startswith("Протокол")
+
+            def done():
+                self._journal_note(note[0], note[1], "user" if manual else "auto")
+                if manual:
+                    (messagebox.showinfo if ok else messagebox.showwarning)(
+                        "CRM", "Протокол отправлен во вкладку «Протоколы»." if ok else note[1], parent=self.root)
+            self._ui_calls.put((done, ()))
+        threading.Thread(target=work, name="crm-push", daemon=True).start()
+
+    def crm_check(self, product_name, login, password, parent=None, on_ok=None, url=None):
+        """Проверить вход в CRM; при успехе сохранить логин, пароль (зашифрованным) и проект.
+        Адрес: вписанный вручную, иначе полученный с нашего сервера, иначе встроенный."""
+        import crm_sync
+        manual = crm_sync.normalize_url(url) if url is not None else None
+
+        def work():
+            products, product = [], ""
+            try:
+                pwd = password or crm_sync.unprotect_password(self.settings.get("crm_password"))
+                base = manual or self.crm_base()
+                try:
+                    who, default, products = crm_sync.Client(base, "", login, pwd).info()
+                except crm_sync.CrmError as e:
+                    if manual or not (crm_sync.address_problem(e) and self.crm_rediscover()):
+                        raise
+                    who, default, products = crm_sync.Client(self.crm_base(), "", login, pwd).info()
+                chosen = next((pid for pid, name in products if name == product_name), "")
+                product = chosen or default
+                blob = crm_sync.protect_password(pwd)
+                err = ""
+            except Exception as e:
+                who, blob, err = "", "", str(e)
+
+            def done():
+                if err:
+                    messagebox.showwarning("CRM", "Не удалось войти: " + err, parent=parent or self.root)
+                    return
+                pname = next((name for pid, name in products if pid == product), "")
+                self.settings.update(crm_product=product, crm_product_name=pname, crm_products=products,
+                                     crm_login=login.strip(), crm_password=blob, crm_name=who)
+                if url is not None:
+                    self.settings["crm_url"] = manual or ""      # пусто — адрес снова автоматический
+                self._crm = None
+                self.save_settings()
+                messagebox.showinfo("CRM", f"Вход работает: {who}." + (f" Проект: {pname}." if pname else ""),
+                                    parent=parent or self.root)
+                if on_ok:
+                    on_ok()
+            self._ui_calls.put((done, ()))
+        threading.Thread(target=work, name="crm-check", daemon=True).start()
+
+    def _crm_product_choice(self, name):
+        """Проект, выбранный в списке настроек (если поменяли без повторной проверки входа)."""
+        pid = next((p for p, n in self.settings.get("crm_products") or [] if n == name), None)
+        return {"crm_product": pid, "crm_product_name": name} if pid else {}
+
+    def crm_disconnect(self):
+        for key in ("crm_password", "crm_name"):
+            self.settings.pop(key, None)
+        self._crm = None
+        self.save_settings()
+
+    def kanban_disconnect(self):
+        for key in ("kanban_token", "kanban_email"):
+            self.settings.pop(key, None)
+        self.save_settings()
+
+    def kanban_check(self, parent=None):
+        import kanban_sync
+        token = self.settings.get("kanban_token")
+
+        def work():
+            try:
+                msg, show = "Подключение работает: " + kanban_sync.check(token), messagebox.showinfo
+            except Exception as e:
+                msg, show = f"Не получилось: {e}", messagebox.showwarning
+            self._ui_calls.put((lambda: show("Канбан", msg, parent=parent or self.root), ()))
+        threading.Thread(target=work, name="kanban-check", daemon=True).start()
+
+    def kanban_connect_dialog(self, parent, on_done=None):
+        import kanban_sync
+        win = tk.Toplevel(parent)
+        win.title("Подключить Канбан")
+        win.transient(parent)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=18)
+        frm.pack(fill="both", expand=True)
+        email, password, status = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        ttk.Label(frm, text="Почта аккаунта Канбана").pack(anchor="w")
+        e1 = ttk.Entry(frm, textvariable=email, width=38)
+        e1.pack(fill="x", pady=(2, 8))
+        ttk.Label(frm, text="Пароль").pack(anchor="w")
+        ttk.Entry(frm, textvariable=password, show="•", width=38).pack(fill="x", pady=(2, 8))
+        ttk.Label(frm, text="Пароль используется один раз для получения ключа доступа и нигде не сохраняется.",
+                  style="Small.TLabel", wraplength=340, justify="left").pack(anchor="w")
+        ttk.Label(frm, textvariable=status, foreground="#b00020", wraplength=340, justify="left").pack(
+            anchor="w", pady=(8, 0))
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=(12, 0))
+        btn = ttk.Button(row, text="Подключить", style="Accent.TButton")
+        btn.pack(side="right")
+        ttk.Button(row, text="Отмена", command=win.destroy).pack(side="right", padx=(0, 8))
+
+        def finish(result, error):
+            if not win.winfo_exists():
+                return
+            btn.config(state="normal")
+            if error:
+                status.set(error)
+                return
+            token, mail = result
+            self.settings.update(kanban_token=token, kanban_email=mail)
+            self.save_settings()
+            win.destroy()
+            if on_done:
+                on_done()
+            messagebox.showinfo("Канбан", f"Подключено: {mail}.\nГотовые встречи будут уходить во вкладку «Встречи».",
+                                parent=parent)
+
+        def go():
+            mail, pw = email.get(), password.get()
+            btn.config(state="disabled")
+            status.set("Подключаюсь…")
+
+            def work():
+                try:
+                    result, error = kanban_sync.connect(mail, pw), ""
+                except kanban_sync.KanbanError as e:
+                    result, error = None, str(e)
+                except Exception as e:
+                    result, error = None, f"{type(e).__name__}: {e}"
+                self._ui_calls.put((lambda: finish(result, error), ()))
+            threading.Thread(target=work, name="kanban-connect", daemon=True).start()
+        btn.config(command=go)
+        win.bind("<Return>", lambda _e: go())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        e1.focus_set()
+
+    def open_path(self, path):
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except (OSError, AttributeError) as e:
+            messagebox.showerror("Открыть файл", f"Не удалось открыть: {e}")
+
+    def toast(self, text, path=None, seconds=25, action=None):
+        """Небольшое окно в углу экрана: не мешает, закрывается само."""
+        try:
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            frame = ttk.Frame(win, padding=12, relief="solid")
+            frame.pack()
+            ttk.Label(frame, text=text, font=("Segoe UI", 10, "bold"), wraplength=320).pack(anchor="w")
+            row = ttk.Frame(frame); row.pack(anchor="e", pady=(8, 0))
+            if path is not None:
+                ttk.Button(row, text="Открыть", command=lambda: (self.open_path(path), win.destroy())).pack(side="left")
+            if action is not None:
+                ttk.Button(row, text=action[0], style="Accent.TButton",
+                           command=lambda: (action[1](), win.destroy())).pack(side="left")
+            ttk.Button(row, text="Закрыть", command=win.destroy).pack(side="left", padx=(6, 0))
+            win.update_idletasks()
+            x = win.winfo_screenwidth() - win.winfo_width() - 24
+            y = win.winfo_screenheight() - win.winfo_height() - 72
+            win.geometry(f"+{x}+{y}")
+            win.after(seconds * 1000, lambda: win.winfo_exists() and win.destroy())
+            return win
+        except tk.TclError:
+            return None
+
+    def cancel_transcription(self, wav=None):
+        tq = getattr(self, "tq", None)
+        if tq is not None:
+            if wav is None or str(wav) == tq.current:
+                tq.cancel()
+            if wav is None:
+                for st in tq.status.values():
+                    if st["state"] == "queued":
+                        st["state"] = "cancelled"
+            else:
+                tq.cancel(wav)
+        self.refresh_records()
+        self.refresh_status()
+
+    def _transcribed(self, key, st):
+        name = Path(key).name
+        if st["state"] == "done":
+            self._journal_note("Расшифровка готова", name, "auto", file=name)
+            self.last_event_text = ""
+            try:
+                import titles
+                titles.apply_initial_name(key)           # название из окна встречи или слов разговора + дата
+            except Exception:
+                self.log.exception("Название встречи не записано")
+
+            def after():
+                if self.auto_summary.get():
+                    self.request_summary(key, automatic=True)
+                else:
+                    self.make_protocol(key, notify="Расшифровка встречи готова")
+            if self.voices_wanted():
+                self.run_voices(key, then=after)       # сначала голоса: имена попадут в итоги и протокол
+            else:
+                after()
+        elif st["state"] == "error":
+            self._journal_note("Ошибка расшифровки", f"{name}: {st['error']}", "auto", file=name)
+            self.last_event_text = f"Расшифровка не удалась: {st['error'][:150]}"
+        self.refresh_records()
+        self.refresh_status()
+
+    def demote_unsure_voices(self):
+        """Один раз: имена голосов, подставленные прошлыми версиями без уверенности, становятся предположениями."""
+        if self.settings.get("voices_unsure_fixed"):
+            return
+
+        def work():
+            import voices
+            n = 0
+            for sp in Path(self.rec_folder).glob("*.speakers.json"):
+                try:
+                    n += voices.demote_unsure(sp.with_name(sp.name[:-len(".speakers.json")] + ".wav"))
+                except Exception:
+                    self.log.exception("Голоса: %s", sp.name)
+            self.settings["voices_unsure_fixed"] = True
+
+            def done():
+                self.save_settings()
+                if n:
+                    self._journal_note("Голоса уточнены", f"Неуверенные подписи сняты во встречах: {n}", "auto")
+                    self.refresh_records()
+                    if self.selected is not None:
+                        self.show_meeting(self.selected, force=True)
+            self._ui_calls.put((done, ()))
+        threading.Thread(target=work, daemon=True).start()
+
+    def backfill_titles(self):
+        """Один раз: дать названия старым записям без названия (ничего не удаляется, ручные названия целы)."""
+        if self.settings.get("titles_backfilled"):
+            return
+
+        def work():
+            try:
+                import titles
+                n = titles.backfill(self.rec_folder)
+            except Exception:
+                self.log.exception("Названия старых записей")
+                return
+            self.settings["titles_backfilled"] = True
+            self.save_settings()
+            if n:
+                self._ui_calls.put((lambda: (self.refresh_records(), self._journal_note(
+                    "Названия старых записей", f"Присвоено названий: {n}", "auto")), ()))
+        threading.Thread(target=work, name="titles", daemon=True).start()
+
+    def housekeeping(self):
+        """Раз в сутки: удалить старое аудио, у которого есть расшифровка."""
+        days = int(self.settings.get("keep_audio_days", 0))
+        protect = []                                      # идущая запись — .part.wav и без расшифровки, её не трогаем
+        tq = getattr(self, "tq", None)
+        if tq is not None:
+            protect += [k for k, st in tq.status.items() if st["state"] not in ("done", "error", "cancelled")]
+
+        def work():
+            try:
+                removed, freed = daily.audio_cleanup(self.rec_folder, days, protect=protect)
+            except Exception:
+                self.log.exception("Очистка записей")
+                return
+            if removed:
+                self._ui_calls.put((self._cleaned, (len(removed), freed, days)))
+        threading.Thread(target=work, name="housekeeping", daemon=True).start()
+        try:
+            self.root.after(24 * 3600 * 1000, self.housekeeping)
+        except tk.TclError:
+            pass
+
+    def _cleaned(self, count, freed, days):
+        self._journal_note("Старое аудио удалено", f"Записей: {count}, освобождено {freed / 1048576:.0f} МБ; "
+                           f"срок хранения {days} дн., тексты и протоколы сохранены", "auto")
+        self.refresh_records()
+
+    def _update_timer(self):
+        """Проверка раз в час (запрос к GitHub лёгкий); без сети — повтор через 10 минут."""
+        self.check_updates(manual=False)
+        try:
+            self.root.after(3600 * 1000, self._update_timer)
+        except tk.TclError:
+            pass
+
+    def check_updates(self, manual=False):
+        if not manual and not self.settings.get("check_updates", True):
+            return
+        self._last_update_check = time.time()
+
+        def work():
+            try:
+                found, error = daily.check_update(APP_VERSION), ""
+            except Exception as e:
+                found, error = None, str(e)
+            self._ui_calls.put((self._update_checked, (found, error, manual)))
+        threading.Thread(target=work, name="update-check", daemon=True).start()
+
+    def _update_checked(self, found, error, manual):
+        if found is None:
+            if manual:
+                messagebox.showinfo("Обновления", f"Не удалось проверить: {error}" if error else
+                                    f"Установлена последняя версия ({APP_VERSION}).")
+            if error and not manual:
+                self.root.after(10 * 60 * 1000, lambda: self.check_updates(manual=False))
+            return
+        version, asset, page = found
+        if self.settings.get("skip_version") == version and not manual:
+            return
+        self.update_found = found
+        self.last_event_text = f"Доступна новая версия {version}"
+        self.show_update_button(version)
+        self.refresh_status()
+        if manual:
+            self.show_window()
+            self._offered_version = None
+            if getattr(self, "_update_toast", None) is None:
+                self.update_toast(found)
+            return
+        self._offer_update()
+
+    def _offer_update(self):
+        """Само предлагает обновиться: окошко в углу экрана (даже если программа свёрнута в трей)."""
+        found = getattr(self, "update_found", None)
+        if not found or getattr(self, "_update_toast", None) is not None:
+            return
+        version = found[0]
+        busy = self.recorder is not None or self.detector.in_meeting or self.detector.state != IDLE
+        what = daily.update_offer(version, self.settings, time.time(), busy)
+        if what == "wait":
+            try:
+                self.root.after(120 * 1000, self._offer_update)       # после встречи
+            except tk.TclError:
+                pass
+            return
+        if what == "hide" or getattr(self, "_offered_version", None) == version:
+            return
+        self._offered_version = version
+        self.update_toast(found)                          # одно окошко с кнопками, без второго уведомления
+
+    def update_toast(self, found):
+        version, asset, page = found
+        try:
+            win = self._update_toast = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            frame = ttk.Frame(win, padding=14, relief="solid")
+            frame.pack()
+            ttk.Label(frame, text=f"Вышла новая версия {version}", font=(theme.FONT, 11, "bold")).pack(anchor="w")
+            ttk.Label(frame, text=f"У вас {APP_VERSION}. Обновление ставится за минуту, записи и настройки "
+                      "сохраняются.", style="Muted.TLabel", wraplength=340, justify="left").pack(anchor="w",
+                                                                                                pady=(4, 0))
+            row = ttk.Frame(frame); row.pack(anchor="e", pady=(10, 0))
+
+            def close():
+                self._update_toast = None
+                if win.winfo_exists():
+                    win.destroy()
+
+            def now():
+                close()
+                self.show_window()
+                self.install_found_update()
+
+            def later():
+                self.settings["update_snooze_until"] = time.time() + 12 * 3600
+                self.settings["update_snooze_version"] = version
+                self.save_settings()
+                close()
+
+            def skip():
+                self.settings["skip_version"] = version
+                self.save_settings()
+                self.hide_update_button()
+                close()
+            ttk.Button(row, text="Пропустить версию", command=skip).pack(side="left")
+            ttk.Button(row, text="Позже", command=later).pack(side="left", padx=6)
+            ttk.Button(row, text="Обновить сейчас", style="Accent.TButton", command=now).pack(side="left")
+            win.update_idletasks()
+            win.geometry(f"+{win.winfo_screenwidth() - win.winfo_width() - 24}+"
+                         f"{win.winfo_screenheight() - win.winfo_height() - 72}")
+        except tk.TclError:
+            self._update_toast = None
+
+    def install_found_update(self):
+        found = getattr(self, "update_found", None)
+        if not found:
+            return
+        version, asset, page = found
+        code = (asset or {}).get("code")
+        if updater.can_update_code(code):
+            self.start_update(code["version"], code, code_only=True)       # только код: exe не меняется
+        elif updater.can_self_update() and asset and asset.get("url"):
+            self.start_update(version, asset)
+        else:
+            import webbrowser
+            webbrowser.open((asset or {}).get("url") or page)
+
+    def start_update(self, version, asset, code_only=False):
+        if self.recorder is not None or self.detector.in_meeting:
+            messagebox.showinfo("Обновление", "Сейчас идёт встреча или запись. Обновите программу после неё: "
+                                "⚙ → «Хранение» → «Проверить сейчас».", parent=self.root)
+            return
+        tq = getattr(self, "tq", None)
+        if (tq is not None and tq.busy()) or self.analysis_running:
+            if not messagebox.askyesno("Обновление", "Сейчас обрабатывается встреча. Обработка продолжится после "
+                                       "обновления заново. Обновить сейчас?", parent=self.root):
+                return
+        win = tk.Toplevel(self.root)
+        win.title("Обновление Meeting Hub")
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = ttk.Frame(win, padding=20)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=f"Обновление до версии {version}", style="H2.TLabel").pack(anchor="w")
+        label = ttk.Label(box, text="Скачиваю…", style="Muted.TLabel", width=52)
+        label.pack(anchor="w", pady=(8, 6))
+        bar = ttk.Progressbar(box, mode="determinate", maximum=100, length=420)
+        bar.pack(fill="x")
+        cancel = threading.Event()
+        btn = ttk.Button(box, text="Отмена", command=cancel.set)
+        btn.pack(anchor="e", pady=(14, 0))
+        win.protocol("WM_DELETE_WINDOW", cancel.set)
+
+        def progress(done, total):
+            def ui():
+                if total:
+                    bar["value"] = done * 100 / total
+                    label.config(text=f"Скачиваю: {done / 1048576:.0f} из {total / 1048576:.0f} МБ")
+            self._ui_calls.put((ui, ()))
+
+        def work():
+            try:
+                path = updater.download(asset, self.data_dir / "updates", progress=progress, cancel=cancel)
+                self._ui_calls.put((finish, (path, "")))
+            except Exception as e:
+                self._ui_calls.put((finish, (None, str(e))))
+
+        def finish(path, error):
+            if path is None:
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+                if "отменено" not in error:
+                    messagebox.showerror("Обновление", error, parent=self.root)
+                return
+            label.config(text="Устанавливаю… Программа перезапустится сама.")
+            bar["value"] = 100
+            btn.state(["disabled"])
+            self._journal_note("Обновление", f"Установка версии {version}" + (" (только код)" if code_only else ""),
+                               "user")
+            try:
+                if code_only:
+                    updater.install_code(path, self.data_dir, version)
+                    updater.restart_self()
+                else:
+                    updater.launch_installer(path)
+            except (OSError, updater.UpdateError) as e:
+                messagebox.showerror("Обновление", f"Не удалось запустить установку: {e}", parent=self.root)
+                win.destroy()
+                return
+            self.root.after(1500, self.quit_app)
+        threading.Thread(target=work, name="update-download", daemon=True).start()
+
+    def _journal_note(self, event, reason, initiator="auto", **extra):
+        entry = self.store.log({"prev": self.detector.state, "new": self.detector.state, "event": event,
+                                "reason": reason, "initiator": initiator, **extra})
+        self._insert_journal_row(entry, select=True)
+        self.log.info("%s | %s | %s", event, reason, extra)
+
+    def toggle_recording_button(self):
+        if self.recorder is not None:
+            self.stop_recording("Пользователь остановил запись", "user")
+            if self.detector.state in (IN_MEETING, ENDING):
+                self.user_action("manual_end")             # вручную остановил — «встреча закончилась?» не спрашиваем
+        else:
+            self.start_recording("Пользователь начал запись", "user", by_meeting=self.detector.in_meeting)
+
+    def toggle_mic_mute(self):
+        """Выключить/включить свой голос в записи (участники вас слышат как обычно)."""
+        rec = self.recorder
+        if rec is None:
+            return
+        rec.set_mic_muted(not rec.mic_muted)
+        self._journal_note("Микрофон в записи " + ("выключен" if rec.mic_muted else "включён"),
+                           "Ваш голос не записывается" if rec.mic_muted else "Ваш голос снова записывается",
+                           "user")
+        self.last_event_text = ("Ваш микрофон в записи выключен." if rec.mic_muted
+                                else "Ваш микрофон в записи включён.")
+        self.refresh_status()
+
+    def toggle_recording_confidential(self):
+        """Во время встречи: пометить её конфиденциальной (или снять пометку)."""
+        rec = self.recorder
+        if rec is None:
+            return
+        rec.set_confidential(not rec.confidential)
+        self._journal_note("Встреча помечена как конфиденциальная" if rec.confidential
+                           else "Пометка «Конфиденциально» снята", "Во время записи", "user")
+        self.last_event_text = ("Встреча конфиденциальная: итоги только локально, в облако не уйдёт." if rec.confidential
+                                else "Пометка «Конфиденциально» снята.")
+        self.refresh_status()
+
+    def check_muted_speech(self):
+        """Микрофон в записи выключен, а вы заговорили (скорее всего, включили микрофон во встрече) —
+        включаем его и в записи, чтобы ваш голос не потерялся. Можно отключить в настройках."""
+        rec = self.recorder
+        if rec is None or not rec.mic_muted or not getattr(rec, "muted_speech", False):
+            return
+        rec.muted_speech = False
+        if self.settings.get("auto_unmute_mic", True):
+            self.toggle_mic_mute()
+            self._journal_note("Микрофон в записи включён сам", "Вы заговорили, а микрофон в записи был выключен",
+                               "auto")
+            self.toast("Вы заговорили — ваш микрофон в записи снова включён.", seconds=12,
+                       action=("Выключить снова", lambda: self.recorder is not None
+                               and not self.recorder.mic_muted and self.toggle_mic_mute()))
+        elif not getattr(self, "_muted_speech_asked", False):
+            self._muted_speech_asked = True
+            self.toast("Вы говорите, а ваш микрофон в записи выключен.", seconds=20,
+                       action=("Включить", lambda: self.recorder is not None and self.recorder.mic_muted
+                               and self.toggle_mic_mute()))
+
+    def toggle_system_mute(self):
+        """Не писать звук компьютера (собеседники и системные звуки) / снова писать."""
+        rec = self.recorder
+        if rec is None:
+            return
+        rec.set_system_muted(not rec.system_muted)
+        self._journal_note("Звук компьютера в записи " + ("выключен" if rec.system_muted else "включён"),
+                           "Собеседники и системные звуки не записываются" if rec.system_muted
+                           else "Звук компьютера снова записывается", "user")
+        self.last_event_text = ("Звук компьютера в записи выключен: собеседников не слышно в записи."
+                                if rec.system_muted else "Звук компьютера в записи включён.")
+        self.refresh_status()
+
+    def ensure_recording_consent(self):
+        if self.settings.get("recording_consent"):
+            return True
+        self.show_window()
+        ok = messagebox.askyesno(
+            "Запись встреч",
+            "Meeting Hub записывает ваш голос и голоса собеседников в файл на этом компьютере.\n\n"
+            "Во многих странах, в том числе в России, участников нужно предупреждать о записи "
+            "разговора. Вы будете предупреждать участников встреч?\n\n"
+            "«Да» — разрешить запись. «Нет» — запись выключена (её можно включить позже).",
+            parent=self.root)
+        self.settings["recording_consent"] = bool(ok)
+        if not ok:
+            self.settings["record_meetings"] = False
+            self.settings["record_off_by_consent"] = True
+            self.record_meetings.set(False)
+        elif self.settings.pop("record_off_by_consent", False):
+            self.settings["record_meetings"] = True        # выключали только из-за отказа — согласие вернуло
+            self.record_meetings.set(True)
+        self.save_settings()
+        return ok
+
+    def start_recording(self, reason, initiator="auto", by_meeting=False):
+        if self.recorder is not None:
+            return
+        if not self.ensure_recording_consent():
+            self._journal_note("Запись не начата", "Нет согласия с условием предупреждать участников", initiator)
+            return
+        cand = self.detector.candidate
+        meta = {"meeting": (cand.label or cand.app) if cand and cand.kind != "manual" else "",
+                "window": strip_browser_suffix(cand.title) if cand and cand.title else "",
+                "started_by": WHO.get(initiator, initiator), "app_version": APP_VERSION}
+        rec = rec_mod.AudioRecorder(self.rec_folder)
+        try:
+            rec.start(meta)
+        except Exception as e:
+            self.log.exception("Запись не запущена")
+            self.last_event_text = f"Запись не запущена: {e}"
+            self._journal_note("Ошибка записи", f"Запись не запущена: {e}", initiator)
+            self.refresh_status()
+            return
+        self.recorder = rec
+        self._sync_google_calendar_title(self.rec_folder / (rec.stem + ".wav"))
+        self.rec_by_meeting = by_meeting
+        self.rec_errors_seen = set()
+        self._journal_note("Запись начата", reason, initiator, file=rec.stem + ".wav")
+        self.last_event_text = "Запись начата. Левый канал — вы, правый — собеседники."
+        self.sounds_forced_on = False
+        if self.settings.get("mute_win_sounds", True):
+            self.mute_win_sounds()
+        if self.settings.get("mute_apps", True):
+            self.start_app_mute()
+        if self.tray is not None:
+            self.tray.notify("Идёт запись встречи. Остановить: правая кнопка по значку у часов → «Остановить запись».",
+                             "Meeting Hub: запись")
+        self.refresh_status()
+
+    def start_app_mute(self):
+        """Заглушить программы из списка (мессенджеры, почта) на время записи."""
+        if not winsounds.supported() or self.app_muter is not None:
+            return
+        cand = self.detector.candidate
+        keep = (cand.app,) if cand and cand.app else ()
+        self.app_muter = appmute.AppMuter(
+            self.apps_backup, appmute.parse_names(self.settings.get("mute_apps_list", appmute.DEFAULT_LIST)),
+            all_mode=bool(self.settings.get("mute_apps_all", False)), keep=keep, log=self.log).start()
+        self._journal_note("Звуки программ заглушены", "Мессенджеры и почта на время записи", "auto")
+
+    def stop_app_mute(self):
+        muter, self.app_muter = self.app_muter, None
+        if muter is not None:
+            threading.Thread(target=muter.stop, daemon=True).start()
+
+    def mute_win_sounds(self):
+        if not winsounds.supported() or winsounds.is_muted(self.sounds_backup):
+            return
+        try:
+            n = winsounds.mute(self.sounds_backup)
+        except Exception:
+            self.log.exception("Звуки Windows не отключены")
+            return
+        if n:
+            self._journal_note("Звуки Windows отключены", "На время записи, чтобы они не попали в запись", "auto")
+
+    def restore_win_sounds(self, why=""):
+        if not winsounds.supported() or not winsounds.is_muted(self.sounds_backup):
+            return
+        try:
+            n = winsounds.restore(self.sounds_backup)
+        except Exception:
+            self.log.exception("Звуки Windows не восстановлены")
+            return
+        if n:
+            self._journal_note("Звуки Windows включены", why or "Запись закончилась", "auto")
+
+    def sounds_are_muted(self):
+        return winsounds.is_muted(self.sounds_backup) or self.app_muter is not None
+
+    def toggle_win_sounds(self):
+        """Из меню значка: вручную включить звуки на время записи или снова отключить."""
+        if self.sounds_are_muted():
+            self.sounds_forced_on = True
+            self.restore_win_sounds("Включено вручную во время записи")
+            self.stop_app_mute()
+        else:
+            self.sounds_forced_on = False
+            self.mute_win_sounds()
+            self.start_app_mute()
+        self.refresh_status()
+
+    def stop_recording(self, reason, initiator="auto", cut_at=None):
+        rec = self.recorder
+        if rec is None:
+            return
+        self.recorder = None
+        self.rec_by_meeting = False
+        self.restore_win_sounds()
+        self.stop_app_mute()
+
+        def work():
+            try:
+                result = rec.stop(cut_at=cut_at)
+                error = ""
+            except Exception as e:
+                self.log.exception("Ошибка сохранения записи")
+                result, error = None, str(e)
+            self._ui_calls.put((self._recording_saved, (result, error, reason, initiator, th)))
+
+        th = threading.Thread(target=work, name="rec-save", daemon=True)
+        self._saving_threads.append(th)
+        th.start()
+        self.refresh_status()
+
+    def _recording_saved(self, result, error, reason, initiator, thread):
+        if thread in self._saving_threads:
+            self._saving_threads.remove(thread)
+        if result is None:
+            self.last_event_text = f"Ошибка сохранения записи: {error}"
+            self._journal_note("Ошибка записи", self.last_event_text, initiator)
+        else:
+            dur = int(result["duration"])
+            note = f"{reason}. Файл {result['path'].name}, {dur // 60} мин {dur % 60} с"
+            if result["trimmed"] >= 1:
+                note += f"; убрано {int(result['trimmed'])} с тишины после встречи"
+            if result["errors"]:
+                note += ". Предупреждения: " + "; ".join(result["errors"])
+            self.last_event_text = "Запись сохранена: " + result["path"].name
+            self._journal_note("Запись сохранена", note, initiator, file=result["path"].name)
+            if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
+                q = self.transcribe_queue()
+                q.set_paused(self.detector.blocks_analysis)
+                q.add(result["path"])
+        self.refresh_records()
+        self.refresh_status()
+
+    def check_recording_health(self):
+        if self.recorder is None:
+            return
+        for name, info in self.recorder.health().items():
+            err = info.get("error")
+            if err and err not in self.rec_errors_seen:
+                self.rec_errors_seen.add(err)
+                hint = rec_mod.blocker_hint()
+                if hint and hint not in self.rec_errors_seen:
+                    self.rec_errors_seen.add(hint)
+                    self._journal_note("Запись заблокирована", hint)
+                self._journal_note("Ошибка записи", err)
+                self.last_event_text = "Проблема с записью: " + err
+
+    def _recover_recordings(self):
+        try:
+            recovered = rec_mod.recover_unfinished(self.rec_folder)
+        except Exception:
+            self.log.exception("Ошибка восстановления записей")
+            return
+        if recovered:
+            names = ", ".join(p.name for p in recovered)
+            def done():
+                self._journal_note("Запись восстановлена",
+                                   f"После неожиданного закрытия программы сведены записи: {names}")
+                self.refresh_records()
+                self.catch_up_transcription()
+            self._ui_calls.put((done, ()))
+
+    # ------------------------------------------------------------------
+    # Вкладка «Записи»
+    # ------------------------------------------------------------------
+    def test_recording(self):
+        if self.recorder is not None:
+            messagebox.showinfo("Проверка записи", "Сейчас идёт запись. Проверку можно запустить после неё.")
+            return
+        try:
+            backend = rec_mod.AutoBackend()
+        except rec_mod.RecorderError as e:
+            messagebox.showerror("Проверка записи", str(e))
+            return
+        try:
+            self.test_btn.config(state="disabled", text="Проверяю… говорите и включите звук")
+        except (tk.TclError, AttributeError):
+            pass
+        self.last_event_text = "Проверка записи: 5 секунд говорите в микрофон и включите любой звук на компьютере."
+        self.refresh_status()
+
+        def work():
+            try:
+                res = rec_mod.self_test(5.0, backend)
+            except Exception as e:
+                res = {"error": rec_mod.describe_error(e)}
+            self._ui_calls.put((self._test_done, (res,)))
+        threading.Thread(target=work, name="rec-test", daemon=True).start()
+
+    def _test_done(self, res):
+        try:
+            self.test_btn.config(state="normal", text="Проверить запись")
+        except (tk.TclError, AttributeError):
+            pass
+        if "error" in res and "mic" not in res:
+            text = "Проверка не удалась: " + res["error"]
+        else:
+            lines = []
+            for name, label in (("mic", "Микрофон (вы)"), ("system", "Звук компьютера (собеседники)")):
+                info = res.get(name, {})
+                lines.append(f"{label}\n  устройство: {info.get('device') or '—'}"
+                             + (f" ({info['config']})" if info.get("config") else ""))
+                if info.get("error"):
+                    lines.append(f"  ОШИБКА: {info['error']}")
+                else:
+                    loud = "слышно" if info.get("peak", 0) > 0.02 else "тишина"
+                    lines.append(f"  получено {info.get('seconds', 0):.1f} с звука, пик {info.get('peak', 0):.2f} — {loud}")
+            text = "\n".join(lines)
+        code, guide = self.diagnose(res)
+        if guide:
+            text += "\n\n" + support.guide_text(guide)
+        self.log.info("recording self-test: %s; diagnosis: %s", res, code)
+        self._journal_note("Проверка записи", text.replace("\n", " "), "user")
+        messagebox.showinfo("Проверка записи", text)
+
+    def diagnose(self, res):
+        if "mic" not in res:
+            res = {"mic": {"error": res.get("error", "")}, "system": {"error": res.get("error", "")}}
+        return support.diagnose(res, kaspersky_loaded=bool(rec_mod.blocker_hint()),
+                                privacy=support.microphone_privacy(),
+                                security=support.running_security_software())
+
+    def full_audio_check(self, then=None):
+        if self.recorder is not None:
+            messagebox.showinfo("Проверка звука", "Сейчас идёт запись. Проверку можно запустить после неё.")
+            return
+        report = self.data_dir / "meeting_hub_audio_report.txt"
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--audio-check", str(report)]
+        else:
+            cmd = [sys.executable.replace("pythonw.exe", "python.exe"), str(app_dir() / "audio_check.py"), str(report)]
+        self.last_event_text = "Подробная проверка звука: около 10 секунд…"
+        self.refresh_status()
+
+        def work():
+            try:
+                subprocess.run(cmd, cwd=str(app_dir()), timeout=180,
+                               capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                error = ""
+            except Exception as e:
+                error = str(e)
+            self._ui_calls.put((then or self._full_check_done, (report, error)))
+        threading.Thread(target=work, name="audio-check", daemon=True).start()
+
+    def _full_check_done(self, report, error):
+        self.last_event_text = (f"Проверка звука не запустилась: {error}" if error
+                                else f"Отчёт проверки звука: {report.name} — пришлите его разработчику.")
+        self.refresh_status()
+        if report.exists():
+            try:
+                os.startfile(str(report))  # type: ignore[attr-defined]
+            except (OSError, AttributeError):
+                pass
+
+    def open_records_folder(self):
+        self.rec_folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(self.rec_folder))  # type: ignore[attr-defined]
+        except (OSError, AttributeError) as e:
+            messagebox.showerror("Записи", f"Не удалось открыть папку: {e}")
+
+    # ------------------------------------------------------------------
+    # Мастер настройки и поддержка
+    # ------------------------------------------------------------------
+    def open_first_run(self):
+        if getattr(self, "wizard", None) is not None and self.wizard.winfo_exists():
+            self.wizard.lift()
+            return
+        self.wizard = FirstRunWizard(self)
+
+    def reload_data(self):
+        """Перечитать данные обучения после переноса из старой версии."""
+        self.store = TrainingStore(self.data_dir / "meeting_hub_training.json")
+        self.detector.set_patterns(self.store.meeting_patterns(), self.store.ignore_patterns())
+        if hasattr(self, "training_tree"):
+            for row in self.training_tree.get_children():
+                self.training_tree.delete(row)
+            for i, ev in enumerate(self.store.legacy_events()[-250:]):
+                self.training_tree.insert("", "end", iid=f"legacy-{i}", values=(
+                    ev.get("time", ""), WHO["legacy"], ev.get("event", ""), ev.get("detail", "")[:200],
+                    ev.get("source", ""), ev.get("feedback", "")))
+            for entry in self.store.data["journal"][-500:]:
+                self._insert_journal_row(entry)
+            self.refresh_training_summary()
+        self.refresh_records()
+
+    def save_support_bundle(self):
+        target = filedialog.asksaveasfilename(
+            parent=self.root, defaultextension=".zip",
+            initialfile=f"MeetingHub-support-{support.now_stamp()}.zip", filetypes=[("ZIP", "*.zip")],
+            title="Сохранить отчёт для поддержки (без записей и расшифровок)")
+        if not target:
+            return
+        self.last_event_text = "Собираю отчёт для поддержки: проверка звука, около 20 секунд…"
+        self.refresh_status()
+
+        def bundle(report, error):
+            try:
+                path = support.support_bundle(target, self.data_dir, APP_VERSION, report,
+                                              {"audio_check_error": error} if error else None)
+                self.last_event_text = f"Отчёт для поддержки сохранён: {path}"
+                messagebox.showinfo("Отчёт для поддержки",
+                                    f"Сохранено: {path}\n\nОтправьте этот файл разработчику. "
+                                    "Записи встреч и расшифровки в него не входят.", parent=self.root)
+            except OSError as e:
+                messagebox.showerror("Отчёт для поддержки", f"Не удалось сохранить: {e}", parent=self.root)
+            self.refresh_status()
+
+        self.full_audio_check(then=bundle)
+
+    # ------------------------------------------------------------------
+    # Вкладка «Обучение»
+    # ------------------------------------------------------------------
+    def build_training_panel(self, parent):
+        intro = ttk.LabelFrame(parent, text="Как работает обнаружение", padding=8)
+        intro.pack(fill="x", pady=(0, 8))
+        ttk.Label(intro, wraplength=1200, justify="left", text=(
+            "Встреча начинается, когда открыто окно встречи (Google Meet, Телемост, Zoom, Teams, Webex или "
+            "ваш сохранённый шаблон) и это приложение использует микрофон: 5 секунд на отмену. "
+            "Выключенный микрофон и тишина встречу не завершают. Когда окно закрыто и микрофон свободен, "
+            "программа спросит «Встреча закончилась?» и завершит режим через 30 секунд. "
+            "Если браузер использует микрофон в незнакомом окне, программа спросит и может запомнить окно. "
+            "Звук не записывается и не анализируется; всё хранится только на этом компьютере.")).pack(anchor="w")
+        bar = ttk.Frame(intro); bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="Начать встречу", command=lambda: self.user_action("manual_start")).pack(side="left")
+        ttk.Button(bar, text="Завершить встречу", command=lambda: self.user_action("manual_end")).pack(side="left", padx=5)
+        ttk.Button(bar, text="Встреча пропущена…", command=self.missed_meeting).pack(side="left", padx=5)
+        ttk.Button(bar, text="Шаблоны встреч…", command=self.open_patterns).pack(side="left", padx=5)
+        ttk.Button(bar, text="Импорт JSON", command=self.import_training).pack(side="right")
+        ttk.Button(bar, text="Экспорт JSON", command=self.export_training).pack(side="right", padx=5)
+
+        cols = [("time", "Время", 140), ("who", "Кто", 110), ("change", "Переход", 260),
+                ("reason", "Причина", 470), ("where", "Приложение / окно", 260), ("label", "Оценка", 80)]
+        self.training_tree = ttk.Treeview(parent, columns=[c[0] for c in cols], show="headings", height=14)
+        for col, label, width in cols:
+            self.training_tree.heading(col, text=label)
+            self.training_tree.column(col, width=width, anchor="w")
+        self.training_tree.pack(fill="both", expand=True)
+        actions = ttk.Frame(parent); actions.pack(fill="x", pady=8)
+        ttk.Button(actions, text="Решение верное", command=lambda: self.label_selected("correct")).pack(side="left")
+        ttk.Button(actions, text="Решение ошибочное…", command=lambda: self.label_selected("wrong")).pack(side="left", padx=5)
+        self.training_summary = ttk.Label(parent, text="")
+        self.training_summary.pack(anchor="w", pady=(0, 4))
+
+        for i, ev in enumerate(self.store.legacy_events()[-250:]):
+            self.training_tree.insert("", "end", iid=f"legacy-{i}", values=(
+                ev.get("time", ""), WHO["legacy"], ev.get("event", ""), ev.get("detail", "")[:200],
+                ev.get("source", ""), ev.get("feedback", "")))
+        for entry in self.store.data["journal"][-500:]:
+            self._insert_journal_row(entry)
+        self.refresh_training_summary()
+
+    def _insert_journal_row(self, entry, select=False):
+        if not hasattr(self, "training_tree"):
+            return
+        change = f"{STATE_LABELS.get(entry.get('prev'), entry.get('prev', ''))} → {STATE_LABELS.get(entry.get('new'), entry.get('new', ''))}"
+        if entry.get("prev") == entry.get("new"):
+            change = entry.get("event", "")
+        where = entry.get("label") or entry.get("app") or ""
+        if entry.get("title"):
+            where += " · " + strip_browser_suffix(entry["title"])[:80]
+        iid = entry.get("id")
+        if self.training_tree.exists(iid):
+            return
+        self.training_tree.insert("", "end", iid=iid, values=(
+            entry.get("time", ""), WHO.get(entry.get("initiator"), entry.get("initiator", "")), change,
+            entry.get("reason", ""), where, USER_LABELS.get(entry.get("user_label", ""), "")))
+        if select:
+            self.training_tree.see(iid)
+        self.refresh_training_summary()
+
+    def refresh_training_summary(self):
+        if not hasattr(self, "training_summary"):
+            return
+        self.training_summary.config(text=(
+            f"Шаблонов встреч: {len(DEFAULT_PATTERNS)} встроенных + {len(self.store.meeting_patterns())} ваших · "
+            f"исключений: {len(self.store.ignore_patterns())} · записей журнала: {len(self.store.data['journal'])} · "
+            f"архив v4.9: {len(self.store.legacy_events())} событий"))
+
+    def label_selected(self, label):
+        sel = self.training_tree.selection()
+        if not sel:
+            messagebox.showinfo("Обучение", "Сначала выберите строку журнала.")
             return
         iid = sel[0]
         if iid.startswith("legacy-"):
@@ -1019,4 +2450,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
