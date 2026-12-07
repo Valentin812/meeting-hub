@@ -1,0 +1,65 @@
+name: Publish Meeting Hub 7.45.4 code update
+
+on:
+  push:
+    branches: [release/v7.45.4-code]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE_TAG: v7.45.3
+      RELEASE_TAG: v7.45.4
+      RELEASE_SHA: e179a9418c8aa8786fcfbf4f9892cbb6ab2381c2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e179a9418c8aa8786fcfbf4f9892cbb6ab2381c2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and verify the code archive
+        run: |
+          python packaging/runtime_tool.py
+          if ($LASTEXITCODE -ne 0) { throw "Runtime contract failed" }
+          $version = $env:RELEASE_TAG.Substring(1)
+          if (-not (Select-String -Quiet -SimpleMatch ('APP_VERSION = "' + $version + '"') app.py)) { throw "Version mismatch" }
+          $asset = python packaging/make_code_zip.py $version pkg
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $asset)) { throw "Code archive was not built" }
+          $base = Join-Path $env:RUNNER_TEMP base
+          $portable = "MeetingHub-$env:BASE_TAG-portable.zip"
+          gh release download $env:BASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $portable --dir $base
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the published Windows runtime" }
+          Expand-Archive -LiteralPath (Join-Path $base $portable) -DestinationPath $base
+          $exe = @(Get-ChildItem -LiteralPath $base -Recurse -Filter MeetingHub.exe -File)
+          if ($exe.Count -ne 1) { throw "Expected one MeetingHub.exe in the portable archive" }
+          $env:MEETINGHUB_DATA = Join-Path $env:RUNNER_TEMP update-test-profile
+          $info = Join-Path $env:MEETINGHUB_DATA code_info.json
+          Start-Process -FilePath $exe[0].FullName -ArgumentList '--code-info' -WindowStyle Hidden -Wait
+          $original = Get-Content -LiteralPath $info -Raw | ConvertFrom-Json
+          if ("v$($original.version)" -ne $env:BASE_TAG) { throw "Unexpected Windows runtime version" }
+          python -c "import sys, updater; updater.install_code(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]))" $asset $env:MEETINGHUB_DATA $version $original.base_runtime
+          if ($LASTEXITCODE -ne 0) { throw "Code update installation failed" }
+          Remove-Item -LiteralPath $info
+          Start-Process -FilePath $exe[0].FullName -ArgumentList '--code-info' -WindowStyle Hidden -Wait
+          $updated = Get-Content -LiteralPath $info -Raw | ConvertFrom-Json
+          if ($updated.version -ne $version -or $updated.base_version -ne $original.base_version -or
+              -not $updated.file.StartsWith($env:MEETINGHUB_DATA, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "The published Windows runtime did not load the new code"
+          }
+          Write-Output "Verified Meeting Hub $($updated.version) on Windows runtime $($updated.base_version)"
+          "CODE_ASSET=$asset" >> $env:GITHUB_ENV
+      - name: Publish the verified code update
+        run: |
+          gh release create $env:RELEASE_TAG $env:CODE_ASSET --repo $env:GITHUB_REPOSITORY --prerelease --target $env:RELEASE_SHA --title "Meeting Hub $env:RELEASE_TAG" --notes "Исправлено всплывающее окно установки Ollama при фоновой подготовке итогов. Выпуск содержит обновление кода для установленного Meeting Hub с совместимой основой (runtime 1 или новее). Обновление проверено на Windows-сборке 7.45.3. Для новой установки доступна версия 7.45.3 с последующим обновлением из программы."
+          if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed" }
