@@ -1423,7 +1423,28 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Button(p, text="Журнал отправок в облако…", command=self.open_cloud_log).pack(
             anchor="w", padx=(28, 0), pady=(8, 0))
 
-        # 4. Хранение
+        # 4. Google Calendar
+        p = page("Календарь")
+        heading(p, "Тема встречи из календаря")
+        hint(p, "При начале записи Meeting Hub ищет событие, которое идёт сейчас или начинается рядом с этим временем, "
+                "и использует его тему как название встречи. Название, изменённое вручную, сохраняется.")
+        ttk.Label(p, text="OAuth Client ID (тип Desktop app)").pack(anchor="w", padx=(28, 0), pady=(2, 4))
+        calendar_client = tk.StringVar(value=s.get("google_calendar_client_id", ""))
+        ttk.Entry(p, textvariable=calendar_client, width=64).pack(anchor="w", padx=(28, 0))
+        ttk.Label(p, style="Small.TLabel", wraplength=540, justify="left",
+                  text="Создайте OAuth Client ID типа Desktop app в Google Cloud Console и включите Google Calendar API.").pack(
+                      anchor="w", padx=(28, 0), pady=(4, 10))
+        calendar_state = ttk.Label(p, text="Подключено" if self.google_calendar.connected else "Не подключено",
+                                   style="Small.TLabel")
+        calendar_state.pack(anchor="w", padx=(28, 0), pady=(0, 6))
+        calendar_row = ttk.Frame(p)
+        calendar_row.pack(anchor="w", padx=(28, 0))
+        ttk.Button(calendar_row, text="Подключить Google Calendar", command=lambda: self.connect_google_calendar(
+            calendar_client.get(), calendar_state)).pack(side="left")
+        ttk.Button(calendar_row, text="Отключить", command=lambda: self.disconnect_google_calendar(
+            calendar_state)).pack(side="left", padx=(8, 0))
+
+        # 5. Хранение
         p = page("Хранение")
         keep_now = int(s.get("keep_audio_days", 0))
         keep = tk.StringVar(value=next((k for k, v in self.KEEP_CHOICES if v == keep_now), "всегда"))
@@ -1445,7 +1466,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Label(p, style="Small.TLabel", text=f"Версия {self.app_version} · данные: {self.data_dir}",
                   wraplength=560).pack(anchor="w", pady=(16, 0))
 
-        # 5. Для опытных
+        # 6. Для опытных
         p = page("Для опытных")
         ttk.Label(p, style="Muted.TLabel", wraplength=560, justify="left", text=(
             "Как программа решает, что идёт встреча, и как её научить. Обычно сюда заходить не нужно.")

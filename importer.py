@@ -193,7 +193,7 @@ def auto_name(wav, result):
     except (OSError, ValueError):
         meta = {}
     fields = {}
-    if title and not meta.get("title_by_user"):
+    if title and not meta.get("title_by_user") and meta.get("title_source") != "calendar":
         import titles
         fields["title"], fields["title_auto"], fields["title_source"] = titles.with_date(title, Path(wav).stem), True, "ai"
     if desc and not meta.get("description_by_user"):

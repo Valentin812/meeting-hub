@@ -44,6 +44,7 @@ import privacy
 import winsounds
 import dictation
 import appmute
+import google_calendar
 import tray as tray_mod
 import theme
 from ui_main import MainWindow
@@ -52,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.4"
+APP_VERSION = "7.45.5"
 
 import support
 from support import app_dir, data_dir
@@ -348,6 +349,8 @@ class App(MainWindow):
         self.analysis_source = None
         self.settings_path = here / "meeting_hub_settings.json"
         self.settings = self.load_settings()
+        self.google_calendar = google_calendar.GoogleCalendar(
+            here / "google_calendar_token.bin", self.settings.get("google_calendar_client_id", ""))
         self.rec_folder = here / "recordings"
         self.recorder = None
         self.rec_by_meeting = False
@@ -518,6 +521,84 @@ class App(MainWindow):
             self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError as e:
             self.log.warning("settings not saved: %s", e)
+
+    def connect_google_calendar(self, client_id, status_label):
+        client_id = (client_id or "").strip()
+        if not client_id:
+            messagebox.showinfo("Google Calendar", "Сначала укажите OAuth Client ID типа Desktop app.", parent=self.root)
+            return
+        self.settings["google_calendar_client_id"] = client_id
+        self.save_settings()
+        self.google_calendar.client_id = client_id
+        status_label.config(text="Открою Google для подтверждения доступа…")
+
+        def worker():
+            try:
+                self.google_calendar.connect()
+                message = "Google Calendar подключён. Буду брать тему подходящего события при начале записи."
+                ok = True
+            except google_calendar.CalendarError as e:
+                message, ok = str(e), False
+            self._ui_calls.put((self._google_calendar_connected, (status_label, message, ok)))
+
+        threading.Thread(target=worker, name="google-calendar-oauth", daemon=True).start()
+
+    def _google_calendar_connected(self, status_label, message, ok):
+        try:
+            status_label.config(text="Подключено" if ok else message)
+        except Exception:
+            pass
+        if ok:
+            self.last_event_text = "Google Calendar подключён."
+        else:
+            messagebox.showerror("Google Calendar", message, parent=self.root)
+        self.refresh_status()
+
+    def disconnect_google_calendar(self, status_label):
+        try:
+            self.google_calendar.disconnect()
+            status_label.config(text="Не подключено")
+            self.last_event_text = "Google Calendar отключён."
+            self.refresh_status()
+        except google_calendar.CalendarError as e:
+            messagebox.showerror("Google Calendar", str(e), parent=self.root)
+
+    def _sync_google_calendar_title(self, wav):
+        if not self.google_calendar.connected or not self.google_calendar.client_id:
+            return
+        recording_id = Path(wav).stem
+
+        def worker():
+            try:
+                event = self.google_calendar.event_near()
+            except google_calendar.CalendarError as e:
+                self.log.info("Google Calendar lookup skipped: %s", e)
+                return
+            if not event:
+                return
+
+            def apply_title():
+                try:
+                    meta_path = Path(wav).with_suffix(".json")
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return
+                if meta.get("title_by_user"):
+                    return
+                fields = dict(event)
+                fields.update(title_auto=True, title_source="calendar")
+                if self.recorder is not None and self.recorder.stem == recording_id:
+                    self.recorder.meta.update(fields)
+                    self.recorder._write_meta()
+                    self.last_event_text = "Тема встречи взята из Google Calendar: " + event["title"]
+                    self.refresh_records()
+                    self.refresh_status()
+                elif Path(wav).exists():
+                    importer.write_meta(wav, fields)
+
+            self._ui_calls.put((apply_title, ()))
+
+        threading.Thread(target=worker, name="google-calendar-event", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Расшифровка записей
@@ -1501,6 +1582,7 @@ class App(MainWindow):
             self.refresh_status()
             return
         self.recorder = rec
+        self._sync_google_calendar_title(self.rec_folder / (rec.stem + ".wav"))
         self.rec_by_meeting = by_meeting
         self.rec_errors_seen = set()
         self._journal_note("Запись начата", reason, initiator, file=rec.stem + ".wav")
