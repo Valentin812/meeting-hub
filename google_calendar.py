@@ -36,19 +36,29 @@ def _protect(data, decrypt=False):
     source = ctypes.create_string_buffer(data)
     blob = _Blob(len(data), ctypes.cast(source, ctypes.POINTER(ctypes.c_ubyte)))
     result = _Blob()
-    crypt = ctypes.windll.crypt32
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    protect = crypt.CryptProtectData
+    protect.argtypes = [ctypes.POINTER(_Blob), ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_Blob)]
+    protect.restype = ctypes.c_int
+    unprotect = crypt.CryptUnprotectData
+    unprotect.argtypes = [ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_Blob)]
+    unprotect.restype = ctypes.c_int
     if decrypt:
-        ok = crypt.CryptUnprotectData(ctypes.byref(blob), None, None, None, None, 0x1, ctypes.byref(result))
+        ok = unprotect(ctypes.byref(blob), None, None, None, None, 0x1, ctypes.byref(result))
     else:
-        ok = crypt.CryptProtectData(ctypes.byref(blob), "Meeting Hub Google Calendar", None, None, None,
-                                    0x1, ctypes.byref(result))
+        ok = protect(ctypes.byref(blob), "Meeting Hub Google Calendar", None, None, None,
+                     0x1, ctypes.byref(result))
     if not ok:
-        raise CalendarError("Windows не смогла безопасно сохранить токен календаря.")
+        raise CalendarError(f"Windows не смогла безопасно сохранить данные Google (код {ctypes.get_last_error()}).")
     try:
         return ctypes.string_at(result.data, result.size)
     finally:
-        ctypes.windll.kernel32.LocalFree(result.data)
-
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        free(result.data)
 
 class GoogleCalendar:
     def __init__(self, token_path, client_id):
