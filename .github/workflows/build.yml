@@ -15,6 +15,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: LABSN/sound-ci-helpers@v1
+      - name: Use legacy signed VB Cable driver on Windows Server
+        shell: pwsh
+        run: |
+          $driver = Join-Path $env:RUNNER_WORKSPACE '..\_actions\LABSN\sound-ci-helpers\v1\windows'
+          # The win10 variant enumerates successfully but returns silent loopback on Server 2022.
+          Push-Location $driver
+          .\devcon.exe remove VBAudioVACWDM
+          if ($LASTEXITCODE -gt 1) { throw "Could not remove the incompatible virtual audio driver" }
+          certutil -addstore TrustedPublisher vbcable.cer
+          if ($LASTEXITCODE -ne 0) { throw "Could not trust the legacy driver signing certificate" }
+          .\devcon.exe install vbcable\vbMmeCable64_win7.inf VBAudioVACWDM
+          if ($LASTEXITCODE -gt 1) { throw "Could not install the compatible virtual audio driver" }
+          Restart-Service AudioEndpointBuilder -Force
+          Restart-Service AudioSrv -Force
+          Pop-Location
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -305,6 +320,7 @@ jobs:
           Write-Output "::notice title=installer upgrade/uninstall::program removed, user data kept"
 
       - name: Publish as GitHub pre-release
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
