@@ -1428,11 +1428,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         heading(p, "Тема встречи из календаря")
         hint(p, "При начале записи Meeting Hub ищет событие, которое идёт сейчас или начинается рядом с этим временем, "
                 "и использует его тему как название встречи. Название, изменённое вручную, сохраняется.")
-        ttk.Label(p, text="OAuth Client ID (тип Desktop app)").pack(anchor="w", padx=(28, 0), pady=(2, 4))
-        calendar_client = tk.StringVar(value=s.get("google_calendar_client_id", ""))
-        ttk.Entry(p, textvariable=calendar_client, width=64).pack(anchor="w", padx=(28, 0))
         ttk.Label(p, style="Small.TLabel", wraplength=540, justify="left",
-                  text="Создайте OAuth Client ID типа Desktop app в Google Cloud Console и включите Google Calendar API.").pack(
+                  text="Нажмите «Подключить», затем войдите в аккаунт на странице Google и разрешите чтение событий календаря.").pack(
                       anchor="w", padx=(28, 0), pady=(4, 10))
         calendar_state = ttk.Label(p, text="Подключено" if self.google_calendar.connected else "Не подключено",
                                    style="Small.TLabel")
@@ -1440,7 +1437,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         calendar_row = ttk.Frame(p)
         calendar_row.pack(anchor="w", padx=(28, 0))
         ttk.Button(calendar_row, text="Подключить Google Calendar", command=lambda: self.connect_google_calendar(
-            calendar_client.get(), calendar_state)).pack(side="left")
+            calendar_state)).pack(side="left")
         ttk.Button(calendar_row, text="Отключить", command=lambda: self.disconnect_google_calendar(
             calendar_state)).pack(side="left", padx=(8, 0))
 
