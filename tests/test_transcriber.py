@@ -98,6 +98,15 @@ class Pure(Base):
 
 
 class File(Base):
+    def test_all_zero_audio_does_not_create_transcript(self):
+        w = self.dir / "blocked.wav"
+        make_wav(w, np.zeros(16000, dtype=np.float32), np.zeros(16000, dtype=np.float32))
+        eng = Fake()
+        with self.assertRaisesRegex(tr.TranscriptionError, "нет звука"):
+            tr.transcribe_file(w, eng)
+        self.assertEqual(eng.calls, [])
+        self.assertFalse(tr.has_transcript(w))
+
     def test_skips_silent_channel_and_writes_outputs(self):
         w = self.dir / "20261023_100000.wav"
         make_wav(w, np.full(16000, 0.3, dtype=np.float32), np.zeros(16000, dtype=np.float32))
