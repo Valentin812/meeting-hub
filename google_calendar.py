@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -51,11 +52,56 @@ def _protect(data, decrypt=False):
 
 class GoogleCalendar:
     def __init__(self, token_path, client_id):
-        self.token_path = token_path
+        self.token_path = Path(token_path)
+        self.credentials_path = self.token_path.with_name("google_calendar_oauth.bin")
         self.client_id = (client_id or DEFAULT_CLIENT_ID).strip()
+        self.client_secret = ""
+        self.credentials_error = ""
         self._lock = threading.Lock()
         self._access_token = ""
         self._access_until = 0
+        self._load_client_credentials()
+
+    @property
+    def credentials_ready(self):
+        return bool(self.client_id and self.client_secret)
+
+    def _load_client_credentials(self):
+        if not self.credentials_path.exists():
+            return
+        try:
+            data = _protect(self.credentials_path.read_bytes(), decrypt=True)
+            saved = json.loads(data.decode("utf-8"))
+            self.client_id = saved["client_id"]
+            self.client_secret = saved["client_secret"]
+            self.credentials_error = ""
+        except (OSError, ValueError, UnicodeDecodeError, KeyError, CalendarError):
+            self.credentials_error = "Файл подключения Google не читается. Загрузите OAuth JSON заново."
+
+    def import_credentials(self, path):
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            installed = data["installed"]
+            client_id = installed["client_id"].strip()
+            client_secret = installed["client_secret"].strip()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise CalendarError("Нужен JSON-файл OAuth клиента типа Desktop app из Google Cloud.") from e
+        if not client_id.endswith(".apps.googleusercontent.com") or not client_secret:
+            raise CalendarError("В файле нет Client ID и Client Secret для Desktop app.")
+        payload = json.dumps({"client_id": client_id, "client_secret": client_secret}).encode("utf-8")
+        encrypted = _protect(payload)
+        self.credentials_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.credentials_path.with_suffix(".tmp")
+        try:
+            temp.write_bytes(encrypted)
+            os.replace(temp, self.credentials_path)
+        except OSError as e:
+            temp.unlink(missing_ok=True)
+            raise CalendarError(f"Не удалось сохранить файл подключения Google: {e}") from e
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.credentials_error = ""
+        self.disconnect()
 
     @property
     def connected(self):
@@ -87,12 +133,21 @@ class GoogleCalendar:
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                details = json.loads(e.read().decode("utf-8", errors="replace"))
+                reason = details.get("error_description") or details.get("error") or e.reason
+            except (ValueError, OSError):
+                reason = e.reason
+            raise CalendarError(f"Google отклонил запрос (HTTP {e.code}): {reason}") from e
         except (urllib.error.URLError, TimeoutError, ValueError) as e:
             raise CalendarError(f"Google Calendar не ответил: {e}") from e
 
     def connect(self):
-        if not self.client_id:
-            raise CalendarError("Укажите OAuth Client ID типа Desktop app в настройках календаря.")
+        if self.credentials_error:
+            raise CalendarError(self.credentials_error)
+        if not self.credentials_ready:
+            raise CalendarError("Сначала загрузите JSON-файл OAuth клиента Desktop app из Google Cloud.")
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
         state = secrets.token_urlsafe(32)
@@ -138,7 +193,8 @@ class GoogleCalendar:
             raise CalendarError("Время входа в Google истекло.")
         if result.get("error"):
             raise CalendarError(result["error"])
-        tokens = self._post_form(TOKEN_URL, {"client_id": self.client_id, "code": result["code"], "code_verifier": verifier,
+        tokens = self._post_form(TOKEN_URL, {"client_id": self.client_id, "client_secret": self.client_secret,
+                                             "code": result["code"], "code_verifier": verifier,
                                              "redirect_uri": redirect, "grant_type": "authorization_code"})
         if not tokens.get("refresh_token"):
             raise CalendarError("Google не выдал токен обновления. Попробуйте подключить аккаунт ещё раз.")
@@ -149,10 +205,13 @@ class GoogleCalendar:
     def _token(self):
         if self._access_token and datetime.now().timestamp() < self._access_until:
             return self._access_token
+        if not self.credentials_ready:
+            raise CalendarError("Загрузите файл подключения Google заново.")
         tokens = self._saved_tokens()
         if not tokens.get("refresh_token"):
             raise CalendarError("Google Calendar не подключён. Подключите его в настройках.")
-        fresh = self._post_form(TOKEN_URL, {"client_id": self.client_id, "refresh_token": tokens["refresh_token"],
+        fresh = self._post_form(TOKEN_URL, {"client_id": self.client_id, "client_secret": self.client_secret,
+                                             "refresh_token": tokens["refresh_token"],
                                              "grant_type": "refresh_token"})
         self._access_token = fresh["access_token"]
         self._access_until = datetime.now().timestamp() + int(fresh.get("expires_in", 3600)) - 60
