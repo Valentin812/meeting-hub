@@ -190,6 +190,8 @@ def transcribe_file(wav, engine, language="ru", should_stop=None, progress=None,
     """Расшифровать запись, записать .txt и .transcript.json. Вернуть путь к .txt."""
     wav = Path(wav)
     mine, theirs = read_channels(wav)
+    if not np.any(mine) and not np.any(theirs):
+        raise TranscriptionError("В записи нет звука. Проверьте доступ к микрофону и звуку компьютера.")
     duration = max(len(mine), len(theirs)) / RATE
     parts = []
     total = (0 if is_silent(mine) else len(mine)) + (0 if is_silent(theirs) else len(theirs))

@@ -182,6 +182,15 @@ class Realtime(Base):
         self.assertTrue(np.all(data[:, 1] == 0))
         self.assertGreater(np.abs(data[:, 0]).mean(), 5000)
 
+    def test_both_devices_missing_is_not_a_saved_recording(self):
+        rec = AudioRecorder(self.dir, Backend({}, fail={"mic", "system"}), rate=RATE, block_sec=0.1)
+        rec.start()
+        time.sleep(0.2)
+        result = rec.stop()
+        self.assertTrue(result["no_audio_sources"])
+        self.assertEqual(json.loads(result["path"].with_suffix(".json").read_text(encoding="utf-8"))["status"],
+                         "failed")
+
     def test_one_device_missing_still_records_other(self):
         rec = AudioRecorder(self.dir, Backend({"mic": ToneSource(0.3), "system": None}, fail={"system"}),
                             rate=RATE, block_sec=0.1)

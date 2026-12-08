@@ -617,6 +617,7 @@ class AudioRecorder:
             except OSError:
                 pass
         errors = [tr.error for tr in self.tracks.values() if tr.error]
+        no_audio_sources = all(tr.error and not tr.started for tr in self.tracks.values())
         self.meta.update({
             "ended": datetime.now().isoformat(timespec="seconds"),
             "duration_sec": round(target / self.rate, 1),
@@ -624,7 +625,8 @@ class AudioRecorder:
             "file": out.name,
             "devices": {name: tr.device for name, tr in self.tracks.items()},
             "errors": errors,
-            "status": "saved",
+            "no_audio_sources": no_audio_sources,
+            "status": "failed" if no_audio_sources else "saved",
         })
         for name in ("mic", "system"):
             since = self._muted_since[name]
@@ -633,7 +635,7 @@ class AudioRecorder:
                 self.meta[name + "_muted_sec"] = round(muted, 1)
         self._write_meta()
         return {"path": out, "duration": target / self.rate, "errors": errors,
-                "trimmed": max(0.0, t_stop - end)}
+                "no_audio_sources": no_audio_sources, "trimmed": max(0.0, t_stop - end)}
 
     @property
     def confidential(self):

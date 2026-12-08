@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.6"
+APP_VERSION = "7.45.7"
 
 import support
 from support import app_dir, data_dir
@@ -820,7 +820,7 @@ class App(MainWindow):
                         tried.add(str(p))
                         self.request_summary(p, automatic=True)
                     continue
-                if it.get("audio_deleted"):
+                if it.get("audio_deleted") or it.get("no_audio_sources"):
                     continue
                 try:
                     if p.stat().st_mtime < limit or (it.get("duration_sec") or 0) < 20:
@@ -1679,19 +1679,24 @@ class App(MainWindow):
                 note += f"; убрано {int(result['trimmed'])} с тишины после встречи"
             if result["errors"]:
                 note += ". Предупреждения: " + "; ".join(result["errors"])
-            self.last_event_text = "Запись сохранена: " + result["path"].name
-            self._journal_note("Запись сохранена", note, initiator, file=result["path"].name)
-            if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
-                q = self.transcribe_queue()
-                q.set_paused(self.detector.blocks_analysis)
-                q.add(result["path"])
+            if result.get("no_audio_sources"):
+                self.last_event_text = "Запись без звука: микрофон и звук компьютера недоступны."
+                self._journal_note("Запись без звука", note, initiator, file=result["path"].name)
+            else:
+                self.last_event_text = "Запись сохранена: " + result["path"].name
+                self._journal_note("Запись сохранена", note, initiator, file=result["path"].name)
+                if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
+                    q = self.transcribe_queue()
+                    q.set_paused(self.detector.blocks_analysis)
+                    q.add(result["path"])
         self.refresh_records()
         self.refresh_status()
 
     def check_recording_health(self):
         if self.recorder is None:
             return
-        for name, info in self.recorder.health().items():
+        health = self.recorder.health()
+        for name, info in health.items():
             err = info.get("error")
             if err and err not in self.rec_errors_seen:
                 self.rec_errors_seen.add(err)
@@ -1701,6 +1706,11 @@ class App(MainWindow):
                     self._journal_note("Запись заблокирована", hint)
                 self._journal_note("Ошибка записи", err)
                 self.last_event_text = "Проблема с записью: " + err
+        if health and all(info.get("error") and not info.get("started") for info in health.values()):
+            hint = rec_mod.blocker_hint() or "Проверьте доступ к микрофону и звуку компьютера, затем начните запись заново."
+            self.stop_recording("Запись остановлена: оба источника звука недоступны", "auto")
+            messagebox.showerror("Запись без звука", "Запись остановлена: ни микрофон, ни звук компьютера не открылись.\n\n" + hint,
+                                 parent=self.root)
 
     def _recover_recordings(self):
         try:
