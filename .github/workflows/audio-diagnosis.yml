@@ -9,6 +9,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: LABSN/sound-ci-helpers@v1
+      - name: Use legacy signed VB Cable driver on Windows Server
+        shell: pwsh
+        run: |
+          $driver = Join-Path $env:RUNNER_WORKSPACE '..\_actions\LABSN\sound-ci-helpers\v1\windows'
+          Push-Location $driver
+          .\devcon.exe remove VBAudioVACWDM
+          certutil -addstore TrustedPublisher vbcable.cer
+          .\devcon.exe install vbcable\vbMmeCable64_win7.inf VBAudioVACWDM
+          Restart-Service AudioEndpointBuilder -Force
+          Restart-Service AudioSrv -Force
+          Pop-Location
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
