@@ -21,6 +21,8 @@ jobs:
           $driver = Join-Path $env:RUNNER_WORKSPACE '..\_actions\LABSN\sound-ci-helpers\v1\windows'
           # The win10 variant enumerates successfully but returns silent loopback on Server 2022.
           Push-Location $driver
+          Stop-Service AudioSrv -Force
+          Stop-Service AudioEndpointBuilder -Force
           .\devcon.exe remove VBAudioVACWDM
           if ($LASTEXITCODE -gt 1) { throw "Could not remove the incompatible virtual audio driver" }
           certutil -addstore TrustedPublisher vbcable.cer
@@ -30,6 +32,9 @@ jobs:
           Restart-Service AudioEndpointBuilder -Force
           Restart-Service AudioSrv -Force
           Pop-Location
+          $devices = @(Get-PnpDevice -Class MEDIA | Where-Object { $_.HardwareID -contains 'VBAudioVACWDM' })
+          if (-not $devices.Count -or ($devices | Where-Object Status -ne 'OK')) { throw 'Virtual audio device is not ready' }
+          exit 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
