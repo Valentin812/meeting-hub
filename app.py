@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.5"
+APP_VERSION = "7.45.6"
 
 import support
 from support import app_dir, data_dir
@@ -522,15 +522,8 @@ class App(MainWindow):
         except OSError as e:
             self.log.warning("settings not saved: %s", e)
 
-    def connect_google_calendar(self, client_id, status_label):
-        client_id = (client_id or "").strip()
-        if not client_id:
-            messagebox.showinfo("Google Calendar", "Сначала укажите OAuth Client ID типа Desktop app.", parent=self.root)
-            return
-        self.settings["google_calendar_client_id"] = client_id
-        self.save_settings()
-        self.google_calendar.client_id = client_id
-        status_label.config(text="Открою Google для подтверждения доступа…")
+    def connect_google_calendar(self, status_label):
+        status_label.config(text="Открою Google для входа в аккаунт и подтверждения доступа…")
 
         def worker():
             try:

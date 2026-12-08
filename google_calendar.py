@@ -14,6 +14,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+DEFAULT_CLIENT_ID = "559577194311-0qmlc7tnis5lnsiqr1g5j4o801gl9nt6.apps.googleusercontent.com"
 SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -51,7 +52,7 @@ def _protect(data, decrypt=False):
 class GoogleCalendar:
     def __init__(self, token_path, client_id):
         self.token_path = token_path
-        self.client_id = (client_id or "").strip()
+        self.client_id = (client_id or DEFAULT_CLIENT_ID).strip()
         self._lock = threading.Lock()
         self._access_token = ""
         self._access_until = 0
