@@ -191,7 +191,7 @@ class GoogleCalendar:
             server = HTTPServer(("127.0.0.1", 0), Callback)
         except OSError as e:
             raise CalendarError(f"Не удалось открыть локальный адрес для входа Google: {e}") from e
-        server.timeout = 120
+        server.timeout = 600
         redirect = f"http://127.0.0.1:{server.server_port}/"
         params = {"client_id": self.client_id, "redirect_uri": redirect, "response_type": "code", "scope": SCOPE,
                   "access_type": "offline", "prompt": "consent", "state": state, "code_challenge": challenge,
@@ -203,7 +203,7 @@ class GoogleCalendar:
         finally:
             server.server_close()
         if not received.is_set():
-            raise CalendarError("Время входа в Google истекло.")
+            raise CalendarError("Время входа в Google истекло. Нажмите «Подключить» ещё раз.")
         if result.get("error"):
             raise CalendarError(result["error"])
         tokens = self._post_form(TOKEN_URL, {"client_id": self.client_id, "client_secret": self.client_secret,
