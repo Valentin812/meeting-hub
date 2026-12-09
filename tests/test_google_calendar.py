@@ -20,6 +20,14 @@ class GoogleCalendarTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.calendar = cal.GoogleCalendar(Path(self.temp.name) / "token.bin", "")
 
+    def test_bundled_credentials_survive_unreadable_old_import(self):
+        (Path(self.temp.name) / "google_calendar_oauth.bin").write_bytes(b"broken")
+        with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"), \
+             patch.object(cal, "_protect", side_effect=cal.CalendarError("cannot decrypt")):
+            calendar = cal.GoogleCalendar(Path(self.temp.name) / "token.bin", "")
+        self.assertTrue(calendar.credentials_ready)
+        self.assertEqual(calendar.credentials_error, "")
+
     def test_bundled_credentials_ignore_old_client_id_setting(self):
         with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"):
             calendar = cal.GoogleCalendar(Path(self.temp.name) / "old-setting-token.bin",
