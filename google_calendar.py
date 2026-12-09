@@ -66,7 +66,7 @@ class GoogleCalendar:
     def __init__(self, token_path, client_id):
         self.token_path = Path(token_path)
         self.credentials_path = self.token_path.with_name("google_calendar_oauth.bin")
-        self.client_id = (client_id or DEFAULT_CLIENT_ID).strip()
+        self.client_id = DEFAULT_CLIENT_ID if DEFAULT_CLIENT_SECRET else (client_id or DEFAULT_CLIENT_ID).strip()
         self.client_secret = DEFAULT_CLIENT_SECRET
         self.credentials_error = ""
         self._lock = threading.Lock()
