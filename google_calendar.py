@@ -88,7 +88,8 @@ class GoogleCalendar:
             self.client_secret = saved["client_secret"]
             self.credentials_error = ""
         except (OSError, ValueError, UnicodeDecodeError, KeyError, CalendarError):
-            self.credentials_error = "Файл подключения Google не читается. Загрузите OAuth JSON заново."
+            if not DEFAULT_CLIENT_SECRET:
+                self.credentials_error = "Не удалось прочитать прежние настройки Google Calendar. Установите обновление."
 
     def import_credentials(self, path):
         try:
