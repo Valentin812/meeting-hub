@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.8"
+APP_VERSION = "7.45.9"
 
 import support
 from support import app_dir, data_dir
@@ -521,20 +521,6 @@ class App(MainWindow):
             self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError as e:
             self.log.warning("settings not saved: %s", e)
-
-    def import_google_calendar_credentials(self, status_label):
-        path = filedialog.askopenfilename(
-            title="Выберите JSON-файл OAuth клиента Desktop app",
-            filetypes=[("Google OAuth JSON", "*.json"), ("Все файлы", "*.*")], parent=self.root)
-        if not path:
-            return
-        try:
-            self.google_calendar.import_credentials(path)
-        except google_calendar.CalendarError as e:
-            messagebox.showerror("Google Calendar", str(e), parent=self.root)
-            return
-        status_label.config(text="Файл подключения добавлен. Войдите в Google.")
-        self.connect_google_calendar(status_label)
 
     def connect_google_calendar(self, status_label):
         status_label.config(text="Открою Google для входа в аккаунт и подтверждения доступа…")

@@ -15,6 +15,8 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from google_calendar_oauth_config import CLIENT_SECRET as DEFAULT_CLIENT_SECRET
+
 DEFAULT_CLIENT_ID = "559577194311-0qmlc7tnis5lnsiqr1g5j4o801gl9nt6.apps.googleusercontent.com"
 SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -65,7 +67,7 @@ class GoogleCalendar:
         self.token_path = Path(token_path)
         self.credentials_path = self.token_path.with_name("google_calendar_oauth.bin")
         self.client_id = (client_id or DEFAULT_CLIENT_ID).strip()
-        self.client_secret = ""
+        self.client_secret = DEFAULT_CLIENT_SECRET
         self.credentials_error = ""
         self._lock = threading.Lock()
         self._access_token = ""
@@ -157,7 +159,7 @@ class GoogleCalendar:
         if self.credentials_error:
             raise CalendarError(self.credentials_error)
         if not self.credentials_ready:
-            raise CalendarError("Сначала загрузите JSON-файл OAuth клиента Desktop app из Google Cloud.")
+            raise CalendarError("Подключение Google Calendar не настроено в этой версии приложения. Установите обновление.")
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
         state = secrets.token_urlsafe(32)
@@ -216,7 +218,7 @@ class GoogleCalendar:
         if self._access_token and datetime.now().timestamp() < self._access_until:
             return self._access_token
         if not self.credentials_ready:
-            raise CalendarError("Загрузите файл подключения Google заново.")
+            raise CalendarError("Подключение Google Calendar не настроено в этой версии приложения. Установите обновление.")
         tokens = self._saved_tokens()
         if not tokens.get("refresh_token"):
             raise CalendarError("Google Calendar не подключён. Подключите его в настройках.")
