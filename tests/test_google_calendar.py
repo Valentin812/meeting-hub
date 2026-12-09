@@ -20,6 +20,13 @@ class GoogleCalendarTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.calendar = cal.GoogleCalendar(Path(self.temp.name) / "token.bin", "")
 
+    def test_bundled_credentials_ignore_old_client_id_setting(self):
+        with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"):
+            calendar = cal.GoogleCalendar(Path(self.temp.name) / "old-setting-token.bin",
+                                          "old-client.apps.googleusercontent.com")
+        self.assertEqual(calendar.client_id, cal.DEFAULT_CLIENT_ID)
+        self.assertEqual(calendar.client_secret, "bundled-secret")
+
     def test_bundled_credentials_connect_without_importing_json(self):
         with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"):
             calendar = cal.GoogleCalendar(Path(self.temp.name) / "bundled-token.bin", "")
