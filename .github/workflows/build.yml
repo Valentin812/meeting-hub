@@ -50,6 +50,18 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           Set-Content -Path base_version.txt -Value $v -NoNewline -Encoding ascii
 
+      - name: Add Google Calendar desktop credential to release
+        shell: pwsh
+        env:
+          GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.GOOGLE_CALENDAR_CLIENT_SECRET }}
+        run: |
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and -not $env:GOOGLE_CALENDAR_CLIENT_SECRET) {
+            throw "GOOGLE_CALENDAR_CLIENT_SECRET is required for a release"
+          }
+          if ($env:GITHUB_REF -eq 'refs/heads/main') {
+            python -c "import os, pathlib; pathlib.Path('google_calendar_oauth_config.py').write_text('CLIENT_SECRET = ' + repr(os.environ['GOOGLE_CALENDAR_CLIENT_SECRET']) + '\n', encoding='utf-8')"
+          }
+
       - name: Build exe
         run: >
           pyinstaller --noconfirm --clean --windowed --name MeetingHub --icon packaging/MeetingHub.ico

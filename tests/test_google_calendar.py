@@ -20,6 +20,45 @@ class GoogleCalendarTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.calendar = cal.GoogleCalendar(Path(self.temp.name) / "token.bin", "")
 
+    def test_bundled_credentials_survive_unreadable_old_import(self):
+        (Path(self.temp.name) / "google_calendar_oauth.bin").write_bytes(b"broken")
+        with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"), \
+             patch.object(cal, "_protect", side_effect=cal.CalendarError("cannot decrypt")):
+            calendar = cal.GoogleCalendar(Path(self.temp.name) / "token.bin", "")
+        self.assertTrue(calendar.credentials_ready)
+        self.assertEqual(calendar.credentials_error, "")
+
+    def test_bundled_credentials_ignore_old_client_id_setting(self):
+        with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"):
+            calendar = cal.GoogleCalendar(Path(self.temp.name) / "old-setting-token.bin",
+                                          "old-client.apps.googleusercontent.com")
+        self.assertEqual(calendar.client_id, cal.DEFAULT_CLIENT_ID)
+        self.assertEqual(calendar.client_secret, "bundled-secret")
+
+    def test_bundled_credentials_connect_without_importing_json(self):
+        with patch.object(cal, "DEFAULT_CLIENT_SECRET", "bundled-secret"):
+            calendar = cal.GoogleCalendar(Path(self.temp.name) / "bundled-token.bin", "")
+        self.assertTrue(calendar.credentials_ready)
+        sent = {}
+
+        def browser_open(url):
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            redirect = params["redirect_uri"][0]
+            callback = redirect + "?state=" + params["state"][0] + "&code=test-code"
+            threading.Thread(target=lambda: urllib.request.urlopen(callback, timeout=5).close(), daemon=True).start()
+            return True
+
+        def post(_url, values):
+            sent.update(values)
+            return {"access_token": "access", "refresh_token": "refresh", "expires_in": 3600}
+
+        with patch.object(cal.webbrowser, "open", side_effect=browser_open), \
+             patch.object(calendar, "_post_form", side_effect=post), \
+             patch.object(calendar, "_save_tokens"):
+            calendar.connect()
+        self.assertEqual(sent["client_secret"], "bundled-secret")
+        self.assertEqual(sent["client_id"], cal.DEFAULT_CLIENT_ID)
+
     def test_imports_desktop_credentials_and_refreshes_with_secret(self):
         source = Path(self.temp.name) / "client.json"
         source.write_text(json.dumps({"installed": {
