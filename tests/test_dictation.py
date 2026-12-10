@@ -1,3 +1,4 @@
+import ast
 import os
 import sys
 import time
@@ -80,6 +81,95 @@ class DictationTests(unittest.TestCase):
         with self.assertRaises(dictation.DictationError):
             dictation.transcribe(Engine(), cap.stop())
         self.assertEqual(dictation.transcribe(Engine(), np.zeros(100, dtype=np.float32)), "")
+
+    def test_pause_hit_and_take(self):
+        cap = dictation.MicCapture(Backend(0.3))
+        cap.levels = [0.2] * 10 + [0.0] * 12          # 1 с речи, потом 1.2 с тишины
+        self.assertTrue(cap.pause_hit())
+        cap.levels = [0.2] * 10 + [0.0] * 11          # тишины ещё мало
+        self.assertFalse(cap.pause_hit())
+        cap.levels = [0.0] * 30                       # речи не было
+        self.assertFalse(cap.pause_hit())
+        cap.levels = [0.2] * 3 + [0.0] * 20           # речи меньше 0.4 с — ещё не фраза
+        self.assertFalse(cap.pause_hit())
+        cap.chunks = [np.full(1600, 0.2, np.float32), np.full(1600, 0.1, np.float32)]
+        cap.levels = [0.2, 0.1]
+        samples = cap.take()
+        self.assertEqual(len(samples), 3200)
+        self.assertEqual(cap.chunks, [])
+        self.assertEqual(cap.levels, [])
+        self.assertEqual(len(cap.take()), 0)
+
+        live = dictation.MicCapture(Backend(0.3)).start()
+        time.sleep(0.35)
+        self.assertTrue(live.levels)                  # запись считает громкость блоков
+        self.assertAlmostEqual(live.levels[0], 0.3, places=5)
+        self.assertFalse(live.pause_hit())            # речь только что была — паузы нет
+        live.stop()
+
+    def test_paste_restore_modes(self):
+        """restore=False не трогает буфер после вставки (сессия вернёт его сама, один раз в конце)."""
+        class FakeRoot:
+            def __init__(self):
+                self.clip, self.after_calls = "прежний текст", []
+
+            def clipboard_get(self):
+                return self.clip
+
+            def clipboard_clear(self):
+                self.clip = ""
+
+            def clipboard_append(self, text):
+                self.clip += text
+
+            def update(self):
+                pass
+
+            def after(self, ms, fn):
+                self.after_calls.append((ms, fn))
+
+        real = dictation.supported
+        dictation.supported = lambda: False        # без настоящих Ctrl+V в чужие окна
+        try:
+            root = FakeRoot()
+            dictation.paste(root, "фраза один")
+            self.assertEqual(root.clip, "фраза один")
+            self.assertEqual(len(root.after_calls), 1)      # возврат прежнего запланирован
+            root.after_calls[0][1]()
+            self.assertEqual(root.clip, "прежний текст")
+
+            root2 = FakeRoot()
+            dictation.paste(root2, "фраза один", restore=False)
+            dictation.paste(root2, "фраза два", restore=False)
+            self.assertEqual(root2.clip, "фраза два")       # вторая вставка заменяет первую в буфере
+            self.assertEqual(root2.after_calls, [])         # и ничего не восстанавливает по таймеру
+        finally:
+            dictation.supported = real
+
+    def test_start_dictation_shows_one_small_notification(self):
+        """При включении диктовки — одно маленькое уведомление, без дубля у значка у часов."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        app_cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "App")
+        funcs = {n.name: n for n in app_cls.body if isinstance(n, ast.FunctionDef)}
+        start = funcs["_start_dictation"]
+        calls = [n for n in ast.walk(start)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        # Успешный старт — компактный toast; обычный toast в начале функции — ошибка микрофона.
+        toasts = [c for c in calls if c.func.attr == "toast"
+                  and any(k.arg == "compact" for k in c.keywords)]
+        tray_notifies = [c for c in calls if c.func.attr == "notify"]
+        self.assertEqual(tray_notifies, [])
+        self.assertEqual(len(toasts), 1)
+        self.assertEqual(toasts[0].args[0].value, "🎙 Говорите…")
+        keywords = {k.arg: k.value for k in toasts[0].keywords}
+        self.assertIsInstance(keywords["compact"], ast.Constant)
+        self.assertTrue(keywords["compact"].value)
+        toast_fn = funcs["toast"]
+        self.assertEqual(toast_fn.args.args[-1].arg, "compact")
+        self.assertIsInstance(toast_fn.args.defaults[-1], ast.Constant)
+        self.assertFalse(toast_fn.args.defaults[-1].value)
 
 
 if __name__ == "__main__":
