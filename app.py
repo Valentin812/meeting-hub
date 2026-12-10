@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.11"
+APP_VERSION = "7.45.12"
 
 import support
 from support import app_dir, data_dir
@@ -696,26 +696,38 @@ class App(MainWindow):
         if not hasattr(self, "_dictation_busy"):
             self._dictation_busy, self._dictation_pending = False, None
         try:                                     # снимок буфера на старте: вернём его один раз, в конце сессии
-            self._dictation_clipboard = self.root.clipboard_get()
+            clip = self.root.clipboard_get()
         except Exception:
-            self._dictation_clipboard = None
+            clip = None
+        self._dictation_clipboard = clip
         self.dictation_hwnd = dictation.foreground_window()
-        self.dictation_cap = dictation.MicCapture(backend).start()
+        # Состояние сессии своё: старая сессия может ещё вставлять хвост, когда новая уже началась.
+        sid = getattr(self, "_dictation_sid", 0) + 1
+        self._dictation_sid = sid
+        sessions = getattr(self, "_dictation_sessions", None)
+        if sessions is None:
+            sessions = self._dictation_sessions = {}
+        state = sessions[sid] = {"inserted": "", "offset": 0, "hwnd": self.dictation_hwnd,
+                                 "clip": clip, "last_live": 0.0, "pasted": False}
+        my_cap = self.dictation_cap = dictation.MicCapture(backend).start()
         # Одно маленькое уведомление — без кнопки и без дубля в значке у часов:
         # оно само закроется в _finish_dictation, когда сочетание нажмут ещё раз.
         self.dictation_toast = self.toast("🎙 Говорите…", seconds=dictation.MAX_SEC + 5, compact=True)
 
         def watch():
             cap = getattr(self, "dictation_cap", None)
-            if cap is None:
+            if cap is not my_cap:                         # сессия закончилась или уже другая
                 return
             if cap.full:                                  # слишком долго — заканчиваем сами
                 self._finish_dictation()
                 return
-            # Пауза после фразы — распознать и вставить её сейчас, запись продолжается.
-            if (self.settings.get("dictation_auto_phrases", True)
-                    and not getattr(self, "_dictation_busy", False) and cap.pause_hit()):
-                self._dictation_process(cap.take(), self.dictation_hwnd, False)
+            if self.settings.get("dictation_auto_phrases", True) and not getattr(self, "_dictation_busy", False):
+                if cap.pause_hit():                       # пауза — фраза целиком, запись продолжается
+                    self._dictation_process(cap.take(), sid, "pause")
+                elif cap.has_speech and time.time() - state["last_live"] >= 1.0:
+                    # По ходу речи: снимок в фон, стабильные сегменты допишутся в поле сейчас.
+                    state["last_live"] = time.time()
+                    self._dictation_process(cap.peek(), sid, "live")
             self.root.after(500, watch)
         self.root.after(500, watch)
 
@@ -736,36 +748,53 @@ class App(MainWindow):
         except Exception as e:                            # микрофон умер сразу — покажем ошибку, а не молча
             samples, pre_err = [], str(e)
         # Фраза ещё распознаётся — хвост встанет в очередь за ней, порядок текста не нарушится.
-        clip_to = getattr(self, "_dictation_clipboard", dictation.CLIPBOARD_UNSET)
+        sid = getattr(self, "_dictation_sid", None)
         if getattr(self, "_dictation_busy", False):
-            self._dictation_pending = (samples, hwnd, pre_err, clip_to)
+            self._dictation_pending = (samples, sid, pre_err)
         else:
-            self._dictation_process(samples, hwnd, True, pre_err, clip_to)
+            self._dictation_process(samples, sid, "final", pre_err)
 
-    def _dictation_process(self, samples, hwnd, final, pre_err="", clip_to=dictation.CLIPBOARD_UNSET):
-        """Распознать кусок и вставить. Один кусок за раз: следующий ждёт, пока этот вставится."""
+    def _dictation_process(self, samples, sid, kind, pre_err=""):
+        """Распознать кусок и вставить. Один кусок за раз: следующий ждёт, пока этот вставится.
+        kind: live — стабильные сегменты по ходу речи; pause — фраза целиком после паузы;
+        final — хвост при завершении. В пофразовом режиме ИИ пропускаем ради скорости."""
         self._dictation_busy = True
+        state = self._dictation_sessions[sid]
+        hwnd, final = state["hwnd"], kind == "final"
+        auto = bool(self.settings.get("dictation_auto_phrases", True))
         language = None if self.settings.get("language", "ru") == "auto" else self.settings.get("language", "ru")
 
         def work():
-            text, err = "", pre_err
+            target, err = "", pre_err
             if not err:
                 try:
                     engine = getattr(self, "_dictation_engine", None)
                     if engine is None:
                         engine = self._dictation_engine = self.make_asr_engine()
                     with self._dictation_load_lock():
-                        text = dictation.transcribe(engine, samples, language)
-                    mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
-                    if text and mode in dictation.PROMPTS:
-                        if final:
-                            self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
-                        try:
-                            answer = self.llm_router().stream(dictation.ai_messages(mode, text), lambda _t: None,
-                                                              meeting="голосовой ввод")
-                            text = dictation.accept_ai(text, answer, mode)
-                        except Exception as e:             # ИИ недоступен — вставляем как распознано
-                            self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
+                        segments = (engine.transcribe(samples, language=language or "ru")
+                                    if len(samples) >= dictation.MIN_SEC * dictation.RATE else [])
+                    segments = [s for s in segments if (s.get("text") or "").strip()]
+                    if kind == "live":
+                        # Последний сегмент ещё растёт и может измениться — его пока не трогаем.
+                        target = dictation.clean_text(segments[:-1]) if len(segments) > 1 else ""
+                    else:
+                        target = dictation.clean_text(segments)
+                        if kind == "final" and not auto:
+                            # Старый режим без пофразовой вставки: текст целиком идёт в ИИ, как раньше.
+                            mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
+                            if target and mode in dictation.PROMPTS:
+                                self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
+                                try:
+                                    answer = self.llm_router().stream(dictation.ai_messages(mode, target),
+                                                                      lambda _t: None, meeting="голосовой ввод")
+                                    target = dictation.accept_ai(target, answer, mode)
+                                except Exception as e:     # ИИ недоступен — вставляем как распознано
+                                    self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
+                        if (kind == "final" and not target
+                                and len(samples) >= dictation.MIN_SEC * dictation.RATE
+                                and float(abs(samples).max()) < 0.003):
+                            err = "микрофон ничего не услышал"
                 except Exception as e:
                     self.log.exception("Голосовой ввод")
                     err = str(e)
@@ -776,32 +805,45 @@ class App(MainWindow):
                     self._journal_note("Голосовой ввод: ошибка", err, "auto")
                     if final:
                         self.toast("Голосовой ввод: " + err, seconds=8)
-                elif text:
+                elif target:
+                    committed = state["inserted"][state["offset"]:]
+                    backs, ins = dictation.plan_update(committed, target)
+                    paste_text = ins
+                    if kind == "pause":
+                        tail = state["inserted"][:len(state["inserted"]) - backs] + ins
+                        if tail and not tail.endswith(" "):
+                            paste_text = ins + " "         # разделитель перед следующей фразой
                     try:
-                        if final and clip_to is not dictation.CLIPBOARD_UNSET:
-                            # Буфер возвращаем один раз в конце — снимок со старта сессии.
-                            dictation.paste(self.root, text, hwnd, restore=False)
-
-                            def restore_clip():
-                                try:
-                                    self.root.clipboard_clear()
-                                    if clip_to:
-                                        self.root.clipboard_append(clip_to)
-                                except tk.TclError:
-                                    pass
-                            self.root.after(2500, restore_clip)
-                        elif final:
-                            dictation.paste(self.root, text, hwnd)
-                        else:
-                            dictation.paste(self.root, text, hwnd, restore=False)
+                        if backs:
+                            dictation.backspace(self.root, backs, hwnd)
+                            state["inserted"] = state["inserted"][:len(state["inserted"]) - backs]
+                        if paste_text:
+                            dictation.paste(self.root, paste_text, hwnd, restore=False)
+                            state["inserted"] += paste_text
+                            state["pasted"] = True
                     except Exception as e:
                         self.log.exception("Вставка текста")
                         if final:
                             self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
+                if kind == "pause":
+                    state["offset"] = len(state["inserted"])
+                if final:
+                    clip, pasted = state["clip"], state.get("pasted", False)
+                    self._dictation_sessions.pop(sid, None)
+                    if pasted and clip is not dictation.CLIPBOARD_UNSET:
+                        # Буфер возвращаем один раз в конце — снимок со старта сессии.
+                        def restore_clip():
+                            try:
+                                self.root.clipboard_clear()
+                                if clip:
+                                    self.root.clipboard_append(clip)
+                            except tk.TclError:
+                                pass
+                        self.root.after(2500, restore_clip)
                 pending = getattr(self, "_dictation_pending", None)
                 if pending is not None:
                     self._dictation_pending = None
-                    self._dictation_process(pending[0], pending[1], True, pending[2], pending[3])
+                    self._dictation_process(pending[0], pending[1], "final", pending[2])
             self._ui_calls.put((done, ()))
         threading.Thread(target=work, name="dictation", daemon=True).start()
 

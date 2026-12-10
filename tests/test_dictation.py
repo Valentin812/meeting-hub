@@ -107,6 +107,27 @@ class DictationTests(unittest.TestCase):
         self.assertFalse(live.pause_hit())            # речь только что была — паузы нет
         live.stop()
 
+    def test_live_plan_update_and_peek(self):
+        # Допечатать хвост — ничего не стирать
+        self.assertEqual(dictation.plan_update("здравствуй", "здравствуй мир"), (0, " мир"))
+        # То же самое — ничего не делать
+        self.assertEqual(dictation.plan_update("здравствуй", "здравствуй"), (0, ""))
+        # Исправить конец: стереть разошедшееся и вставить новое
+        self.assertEqual(dictation.plan_update("здравствуй мир", "здравствуй марс"), (2, "арс"))
+        # Пустое поле — просто вставить
+        self.assertEqual(dictation.plan_update("", "привет"), (0, "привет"))
+        # Переписать целиком
+        self.assertEqual(dictation.plan_update("старое", "новое"), (6, "новое"))
+
+        cap = dictation.MicCapture(Backend(0.3))
+        cap.chunks = [np.full(1600, 0.2, np.float32)]
+        cap.levels = [0.2]
+        self.assertTrue(cap.has_speech)
+        self.assertEqual(len(cap.peek()), 1600)
+        self.assertEqual(len(cap.chunks), 1)              # peek ничего не забирает
+        self.assertEqual(len(cap.take()), 1600)
+        self.assertFalse(cap.has_speech)                  # после take уровней нет
+
     def test_paste_restore_modes(self):
         """restore=False не трогает буфер после вставки (сессия вернёт его сама, один раз в конце)."""
         class FakeRoot:

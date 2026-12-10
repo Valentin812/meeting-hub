@@ -228,6 +228,10 @@ class MicCapture:
     def full(self):
         return self.frames_total >= self.max_frames
 
+    @property
+    def has_speech(self):
+        return bool(self.levels) and max(self.levels) > 0.004
+
     def pause_hit(self, silence_sec=AUTO_PAUSE_SEC, min_speech_sec=MIN_SEC):
         """Была речь и после неё уже silence_sec тишины — фраза закончена, можно вставлять.
         Порог громкости — как в нарезке GigaAM: max(0.004, 12% от громких блоков)."""
@@ -239,6 +243,10 @@ class MicCapture:
         if not len(voiced) or len(voiced) * self.block_sec < min_speech_sec:
             return False
         return (len(arr) - 1 - int(voiced[-1])) * self.block_sec >= silence_sec
+
+    def peek(self):
+        """Снимок накопленного, не забирая его (живое распознавание по ходу речи)."""
+        return np.concatenate(list(self.chunks)) if self.chunks else np.zeros(0, dtype=np.float32)
 
     def take(self):
         """Забрать накопленное и начать с чистого листа (запись при этом продолжается)."""
@@ -254,6 +262,17 @@ class MicCapture:
         if self.error and not len(samples):
             raise DictationError(self.error)
         return samples
+
+
+def plan_update(current, target):
+    """Как превратить уже вставленное в поле в новое распознавание: (стереть с конца, вставить).
+    current — кусок текущей фразы, который уже стоит в поле."""
+    if target == current:
+        return (0, "")
+    if target.startswith(current):
+        return (0, target[len(current):])
+    n = len(os.path.commonprefix([current, target]))
+    return (len(current) - n, target[n:])
 
 
 def transcribe(engine, samples, language="ru"):
@@ -342,6 +361,21 @@ def foreground_window():
 
 
 CLIPBOARD_UNSET = object()      # буфер при старте диктовки никто не снимал
+
+
+def backspace(root, count, hwnd=None):
+    """Стереть count символов перед курсором (живые правки уже вставленного текста)."""
+    if count <= 0 or not supported():
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    if hwnd:
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.08)
+    root.update()
+    for _ in range(count):
+        user32.keybd_event(0x08, 0, 0, 0)
+        user32.keybd_event(0x08, 0, 0x0002, 0)
 
 
 def paste(root, text, hwnd=None, restore_after_ms=2500, restore=True):
