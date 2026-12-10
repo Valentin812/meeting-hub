@@ -1225,11 +1225,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Combobox(mrow, textvariable=d_mode, values=list(dictation.MODES.values()), state="readonly",
                      width=34).pack(side="left", padx=8)
         d_auto = tk.BooleanVar(value=bool(s.get("dictation_auto_phrases", True)))
-        ttk.Checkbutton(p, text="Вставлять каждую фразу после паузы, сразу в поле (без повторного сочетания)",
+        ttk.Checkbutton(p, text="Писать по ходу речи: текст появляется в поле во время диктовки, без ИИ-обработки",
                         variable=d_auto).pack(anchor="w", padx=(28, 0))
         hint(p, "Нажмите «Записать сочетание» и нажмите нужные клавиши — программа сама их определит и проверит, "
-                "не заняты ли они другой программой. Потом в любой программе: сочетание — говорите. После паузы "
-                "фраза сама появится там, где курсор; сочетание ещё раз — закончить раньше. Распознаётся на этом компьютере.")
+                "не заняты ли они другой программой. Потом в любой программе: сочетание — говорите, текст появляется "
+                "по ходу речи; сочетание ещё раз — закончить раньше. В этом режиме обработка ИИ не применяется — "
+                "ради скорости; нужен ИИ — снимите галочку выше. Распознаётся на этом компьютере.")
         row = ttk.Frame(p); row.pack(anchor="w", pady=(6, 0))
         ttk.Label(row, text="Оформление").pack(side="left")
         theme_var = tk.StringVar(value=dict((v, k) for k, v in self.THEMES).get(s.get("theme", "system"),
