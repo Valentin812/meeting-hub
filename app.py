@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.12"
+APP_VERSION = "7.45.13"
 
 import support
 from support import app_dir, data_dir
@@ -776,8 +776,8 @@ class App(MainWindow):
                                     if len(samples) >= dictation.MIN_SEC * dictation.RATE else [])
                     segments = [s for s in segments if (s.get("text") or "").strip()]
                     if kind == "live":
-                        # Последний сегмент ещё растёт и может измениться — его пока не трогаем.
-                        target = dictation.clean_text(segments[:-1]) if len(segments) > 1 else ""
+                        # Текущий сегмент ещё растёт: печатаем его без последних двух слов (хвост нестабилен).
+                        target = dictation.live_target(segments)
                     else:
                         target = dictation.clean_text(segments)
                         if kind == "final" and not auto:

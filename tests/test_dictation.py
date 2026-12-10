@@ -128,6 +128,18 @@ class DictationTests(unittest.TestCase):
         self.assertEqual(len(cap.take()), 1600)
         self.assertFalse(cap.has_speech)                  # после take уровней нет
 
+    def test_live_target(self):
+        self.assertEqual(dictation.live_target([]), "")
+        # Один растущий сегмент: печатаем всё, кроме последних двух слов, точку polish убираем
+        self.assertEqual(dictation.live_target([{"text": "раз два три четыре."}]), "раз два")
+        # Сегмент из двух слов целиком в хвосте — печатать пока нечего
+        self.assertEqual(dictation.live_target([{"text": "раз два."}]), "")
+        # Законченный сегмент + растущий
+        self.assertEqual(
+            dictation.live_target([{"text": "Первое предложение."},
+                                   {"text": "второе ещё не кончилось слово."}]),
+            "Первое предложение. второе ещё не")
+
     def test_paste_restore_modes(self):
         """restore=False не трогает буфер после вставки (сессия вернёт его сама, один раз в конце)."""
         class FakeRoot:

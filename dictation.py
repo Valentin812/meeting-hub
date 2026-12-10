@@ -264,6 +264,20 @@ class MicCapture:
         return samples
 
 
+def live_target(segments):
+    """Текст для живых правок: законченные сегменты + текущий без последних двух слов.
+    Текущий сегмент ещё растёт — его хвост распознавание может уточнить, не печатаем."""
+    if not segments:
+        return ""
+    done = [(s.get("text") or "") for s in segments[:-1]]
+    words = " ".join((segments[-1].get("text") or "").split()).split()
+    if len(words) > 2:
+        partial = " ".join(words[:-2]).rstrip(".,!?;:»")
+        if partial:
+            done.append(partial)
+    return clean_text([{"text": t} for t in done])
+
+
 def plan_update(current, target):
     """Как превратить уже вставленное в поле в новое распознавание: (стереть с конца, вставить).
     current — кусок текущей фразы, который уже стоит в поле."""
