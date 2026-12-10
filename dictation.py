@@ -15,6 +15,7 @@ import numpy as np
 RATE = 16000
 MAX_SEC = 120            # дольше — диктовка заканчивается сама
 MIN_SEC = 0.4
+AUTO_PAUSE_SEC = 1.2     # пауза после речи — фраза готова, её можно вставлять, не дожидаясь конца диктовки
 DEFAULT_HOTKEY = "Ctrl+Alt+Space"
 
 MODS = {"ctrl": 0x2, "control": 0x2, "ctl": 0x2, "alt": 0x1, "shift": 0x4, "win": 0x8}
@@ -173,8 +174,11 @@ class MicCapture:
 
     def __init__(self, backend, rate=RATE, block_sec=0.1, max_sec=MAX_SEC):
         self.backend, self.rate, self.block = backend, rate, max(1, int(rate * block_sec))
+        self.block_sec = block_sec
         self.max_frames = int(max_sec * rate)
         self.chunks, self.error = [], ""
+        self.frames_total = 0                     # всего записано за сессию, включая уже забранные фразы
+        self.levels = []                          # громкость (RMS) каждого блока — для паузы после речи
         self._stop = threading.Event()
         self._thread = None
 
@@ -203,7 +207,9 @@ class MicCapture:
                 if block is not None and len(block):
                     x = np.asarray(block, dtype=np.float32).reshape(-1)
                     self.chunks.append(x)
+                    self.levels.append(float(np.sqrt(np.mean(x * x))) if len(x) else 0.0)
                     got += len(x)
+                    self.frames_total += len(x)
         except Exception as e:
             self.error = f"запись прервалась: {e}"
         finally:
@@ -220,13 +226,31 @@ class MicCapture:
 
     @property
     def full(self):
-        return sum(len(c) for c in self.chunks) >= self.max_frames
+        return self.frames_total >= self.max_frames
+
+    def pause_hit(self, silence_sec=AUTO_PAUSE_SEC, min_speech_sec=MIN_SEC):
+        """Была речь и после неё уже silence_sec тишины — фраза закончена, можно вставлять.
+        Порог громкости — как в нарезке GigaAM: max(0.004, 12% от громких блоков)."""
+        if not self.levels:
+            return False
+        arr = np.asarray(self.levels, dtype=np.float64)
+        thr = max(0.004, 0.12 * float(np.percentile(arr, 90)))
+        voiced = np.flatnonzero(arr > thr)
+        if not len(voiced) or len(voiced) * self.block_sec < min_speech_sec:
+            return False
+        return (len(arr) - 1 - int(voiced[-1])) * self.block_sec >= silence_sec
+
+    def take(self):
+        """Забрать накопленное и начать с чистого листа (запись при этом продолжается)."""
+        chunks, self.chunks = self.chunks, []
+        self.levels = []
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def stop(self):
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3)
-        samples = np.concatenate(self.chunks) if self.chunks else np.zeros(0, dtype=np.float32)
+        samples = self.take()
         if self.error and not len(samples):
             raise DictationError(self.error)
         return samples
@@ -317,8 +341,13 @@ def foreground_window():
     return ctypes.windll.user32.GetForegroundWindow()
 
 
-def paste(root, text, hwnd=None, restore_after_ms=2500):
-    """Вставить текст туда, где курсор: буфер обмена + Ctrl+V. Прежний текст буфера возвращается."""
+CLIPBOARD_UNSET = object()      # буфер при старте диктовки никто не снимал
+
+
+def paste(root, text, hwnd=None, restore_after_ms=2500, restore=True):
+    """Вставить текст туда, где курсор: буфер обмена + Ctrl+V.
+    restore=False — только вставить: прежний буфер вернёт вызывающий в самом конце сессии
+    (при вставке фраза за фразой иначе восстановления перемешаются)."""
     if not text:
         return
     try:
@@ -341,7 +370,7 @@ def paste(root, text, hwnd=None, restore_after_ms=2500):
         user32.keybd_event(0x56, 0, 0, 0)
         user32.keybd_event(0x56, 0, up, 0)
         user32.keybd_event(0x11, 0, up, 0)
-    if old is not None:
+    if restore and old is not None:
         def back():
             try:
                 root.clipboard_clear()

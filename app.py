@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.10"
+APP_VERSION = "7.45.11"
 
 import support
 from support import app_dir, data_dir
@@ -622,6 +622,7 @@ class App(MainWindow):
             self.dictation_status = f"работает: {combo}"
             self._hotkey_tries = 0
             self._journal_note("Голосовой ввод включён", combo, "auto")
+            self._warm_dictation_engine()       # модель заранее в памяти — первая фраза не ждёт загрузку
         except Exception as e:
             self.hotkey = None
             self.dictation_status = f"не работает: {e}"
@@ -633,6 +634,41 @@ class App(MainWindow):
                 return
             self._hotkey_tries = 0
             self._journal_note("Голосовой ввод не включён", f"{combo}: {e}", "auto")
+
+    def _dictation_load_lock(self):
+        lock = getattr(self, "_dictation_lock", None)
+        if lock is None:
+            lock = self._dictation_lock = threading.Lock()
+        return lock
+
+    def _warm_dictation_engine(self):
+        """Загрузить модель распознавания в фоне при старте: иначе первая диктовка платит загрузку."""
+        if getattr(self, "_dictation_warming", False):
+            return
+        engine = getattr(self, "_dictation_engine", None)
+        if engine is None:
+            try:
+                engine = self._dictation_engine = self.make_asr_engine()
+            except Exception as e:
+                self.log.warning("Голосовой ввод: движок не создался: %s", e)
+                return
+        try:
+            if engine.model is not None or not engine.model_present():
+                return                   # не качаем модель молча при старте — только если она уже на месте
+        except Exception:
+            return
+        self._dictation_warming = True
+        self._dictation_load_lock()          # блокировку создаём здесь, в главном потоке, — без гонок
+
+        def warm():
+            try:
+                with self._dictation_load_lock():
+                    engine.load()
+            except Exception as e:
+                self.log.warning("Голосовой ввод: прогрев модели не удался: %s", e)
+            finally:
+                self._dictation_warming = False
+        threading.Thread(target=warm, name="dictation-warm", daemon=True).start()
 
     def toggle_dictation(self):
         self.log.info("Голосовой ввод: нажато сочетание")
@@ -656,13 +692,18 @@ class App(MainWindow):
         except Exception as e:
             self.toast(f"Голосовой ввод: микрофон недоступен ({e})", seconds=8)
             return
+        self._warm_dictation_engine()
+        if not hasattr(self, "_dictation_busy"):
+            self._dictation_busy, self._dictation_pending = False, None
+        try:                                     # снимок буфера на старте: вернём его один раз, в конце сессии
+            self._dictation_clipboard = self.root.clipboard_get()
+        except Exception:
+            self._dictation_clipboard = None
         self.dictation_hwnd = dictation.foreground_window()
         self.dictation_cap = dictation.MicCapture(backend).start()
-        combo = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
-        self.dictation_toast = self.toast(f"🎙 Говорите… Нажмите {combo} ещё раз — текст вставится, где курсор.",
-                                          seconds=dictation.MAX_SEC + 5)
-        if self.tray is not None:
-            self.tray.notify("Говорите — нажмите сочетание ещё раз, чтобы вставить текст.", "Голосовой ввод")
+        # Одно маленькое уведомление — без кнопки и без дубля в значке у часов:
+        # оно само закроется в _finish_dictation, когда сочетание нажмут ещё раз.
+        self.dictation_toast = self.toast("🎙 Говорите…", seconds=dictation.MAX_SEC + 5, compact=True)
 
         def watch():
             cap = getattr(self, "dictation_cap", None)
@@ -670,52 +711,97 @@ class App(MainWindow):
                 return
             if cap.full:                                  # слишком долго — заканчиваем сами
                 self._finish_dictation()
-            else:
-                self.root.after(500, watch)
+                return
+            # Пауза после фразы — распознать и вставить её сейчас, запись продолжается.
+            if (self.settings.get("dictation_auto_phrases", True)
+                    and not getattr(self, "_dictation_busy", False) and cap.pause_hit()):
+                self._dictation_process(cap.take(), self.dictation_hwnd, False)
+            self.root.after(500, watch)
         self.root.after(500, watch)
 
     def _finish_dictation(self):
-        cap, self.dictation_cap = self.dictation_cap, None
+        cap, self.dictation_cap = getattr(self, "dictation_cap", None), None
+        if cap is None:
+            return
         hwnd = getattr(self, "dictation_hwnd", None)
         t = getattr(self, "dictation_toast", None)
+        self.dictation_toast = None
         if t is not None:
             try:
                 t.destroy()
             except tk.TclError:
                 pass
+        try:
+            samples, pre_err = cap.stop(), ""
+        except Exception as e:                            # микрофон умер сразу — покажем ошибку, а не молча
+            samples, pre_err = [], str(e)
+        # Фраза ещё распознаётся — хвост встанет в очередь за ней, порядок текста не нарушится.
+        clip_to = getattr(self, "_dictation_clipboard", dictation.CLIPBOARD_UNSET)
+        if getattr(self, "_dictation_busy", False):
+            self._dictation_pending = (samples, hwnd, pre_err, clip_to)
+        else:
+            self._dictation_process(samples, hwnd, True, pre_err, clip_to)
+
+    def _dictation_process(self, samples, hwnd, final, pre_err="", clip_to=dictation.CLIPBOARD_UNSET):
+        """Распознать кусок и вставить. Один кусок за раз: следующий ждёт, пока этот вставится."""
+        self._dictation_busy = True
         language = None if self.settings.get("language", "ru") == "auto" else self.settings.get("language", "ru")
 
         def work():
-            text, err = "", ""
-            try:
-                samples = cap.stop()
-                engine = getattr(self, "_dictation_engine", None)
-                if engine is None:
-                    engine = self._dictation_engine = self.make_asr_engine()
-                text = dictation.transcribe(engine, samples, language)
-                mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
-                if text and mode in dictation.PROMPTS:
-                    self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
-                    try:
-                        answer = self.llm_router().stream(dictation.ai_messages(mode, text), lambda _t: None,
-                                                          meeting="голосовой ввод")
-                        text = dictation.accept_ai(text, answer, mode)
-                    except Exception as e:                 # ИИ недоступен — вставляем как распознано
-                        self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
-            except Exception as e:
-                self.log.exception("Голосовой ввод")
-                err = str(e)
+            text, err = "", pre_err
+            if not err:
+                try:
+                    engine = getattr(self, "_dictation_engine", None)
+                    if engine is None:
+                        engine = self._dictation_engine = self.make_asr_engine()
+                    with self._dictation_load_lock():
+                        text = dictation.transcribe(engine, samples, language)
+                    mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
+                    if text and mode in dictation.PROMPTS:
+                        if final:
+                            self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
+                        try:
+                            answer = self.llm_router().stream(dictation.ai_messages(mode, text), lambda _t: None,
+                                                              meeting="голосовой ввод")
+                            text = dictation.accept_ai(text, answer, mode)
+                        except Exception as e:             # ИИ недоступен — вставляем как распознано
+                            self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
+                except Exception as e:
+                    self.log.exception("Голосовой ввод")
+                    err = str(e)
 
             def done():
+                self._dictation_busy = False
                 if err:
                     self._journal_note("Голосовой ввод: ошибка", err, "auto")
-                    self.toast("Голосовой ввод: " + err, seconds=8)
+                    if final:
+                        self.toast("Голосовой ввод: " + err, seconds=8)
                 elif text:
                     try:
-                        dictation.paste(self.root, text, hwnd)
+                        if final and clip_to is not dictation.CLIPBOARD_UNSET:
+                            # Буфер возвращаем один раз в конце — снимок со старта сессии.
+                            dictation.paste(self.root, text, hwnd, restore=False)
+
+                            def restore_clip():
+                                try:
+                                    self.root.clipboard_clear()
+                                    if clip_to:
+                                        self.root.clipboard_append(clip_to)
+                                except tk.TclError:
+                                    pass
+                            self.root.after(2500, restore_clip)
+                        elif final:
+                            dictation.paste(self.root, text, hwnd)
+                        else:
+                            dictation.paste(self.root, text, hwnd, restore=False)
                     except Exception as e:
                         self.log.exception("Вставка текста")
-                        self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
+                        if final:
+                            self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
+                pending = getattr(self, "_dictation_pending", None)
+                if pending is not None:
+                    self._dictation_pending = None
+                    self._dictation_process(pending[0], pending[1], True, pending[2], pending[3])
             self._ui_calls.put((done, ()))
         threading.Thread(target=work, name="dictation", daemon=True).start()
 
@@ -1137,22 +1223,25 @@ class App(MainWindow):
         except (OSError, AttributeError) as e:
             messagebox.showerror("Открыть файл", f"Не удалось открыть: {e}")
 
-    def toast(self, text, path=None, seconds=25, action=None):
-        """Небольшое окно в углу экрана: не мешает, закрывается само."""
+    def toast(self, text, path=None, seconds=25, action=None, compact=False):
+        """Небольшое окно в углу экрана: не мешает, закрывается само.
+        compact=True — совсем маленькое, без кнопки «Закрыть» (для голосового ввода)."""
         try:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            frame = ttk.Frame(win, padding=12, relief="solid")
+            frame = ttk.Frame(win, padding=8 if compact else 12, relief="solid")
             frame.pack()
-            ttk.Label(frame, text=text, font=("Segoe UI", 10, "bold"), wraplength=320).pack(anchor="w")
-            row = ttk.Frame(frame); row.pack(anchor="e", pady=(8, 0))
-            if path is not None:
-                ttk.Button(row, text="Открыть", command=lambda: (self.open_path(path), win.destroy())).pack(side="left")
-            if action is not None:
-                ttk.Button(row, text=action[0], style="Accent.TButton",
-                           command=lambda: (action[1](), win.destroy())).pack(side="left")
-            ttk.Button(row, text="Закрыть", command=win.destroy).pack(side="left", padx=(6, 0))
+            ttk.Label(frame, text=text, font=("Segoe UI", 9 if compact else 10, "bold"),
+                      wraplength=200 if compact else 320).pack(anchor="w")
+            if not compact:
+                row = ttk.Frame(frame); row.pack(anchor="e", pady=(8, 0))
+                if path is not None:
+                    ttk.Button(row, text="Открыть", command=lambda: (self.open_path(path), win.destroy())).pack(side="left")
+                if action is not None:
+                    ttk.Button(row, text=action[0], style="Accent.TButton",
+                               command=lambda: (action[1](), win.destroy())).pack(side="left")
+                ttk.Button(row, text="Закрыть", command=win.destroy).pack(side="left", padx=(6, 0))
             win.update_idletasks()
             x = win.winfo_screenwidth() - win.winfo_width() - 24
             y = win.winfo_screenheight() - win.winfo_height() - 72

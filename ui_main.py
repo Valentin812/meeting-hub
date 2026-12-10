@@ -1224,9 +1224,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                                                         dictation.MODES[dictation.DEFAULT_MODE]))
         ttk.Combobox(mrow, textvariable=d_mode, values=list(dictation.MODES.values()), state="readonly",
                      width=34).pack(side="left", padx=8)
+        d_auto = tk.BooleanVar(value=bool(s.get("dictation_auto_phrases", True)))
+        ttk.Checkbutton(p, text="Вставлять каждую фразу после паузы, сразу в поле (без повторного сочетания)",
+                        variable=d_auto).pack(anchor="w", padx=(28, 0))
         hint(p, "Нажмите «Записать сочетание» и нажмите нужные клавиши — программа сама их определит и проверит, "
-                "не заняты ли они другой программой. Потом в любой программе: сочетание — говорите — сочетание "
-                "ещё раз, и текст появится там, где курсор. Распознаётся на этом компьютере.")
+                "не заняты ли они другой программой. Потом в любой программе: сочетание — говорите. После паузы "
+                "фраза сама появится там, где курсор; сочетание ещё раз — закончить раньше. Распознаётся на этом компьютере.")
         row = ttk.Frame(p); row.pack(anchor="w", pady=(6, 0))
         ttk.Label(row, text="Оформление").pack(side="left")
         theme_var = tk.StringVar(value=dict((v, k) for k, v in self.THEMES).get(s.get("theme", "system"),
@@ -1512,6 +1515,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             dict_changed = (bool(d_on.get()), d_key.get().strip()) != (
                 bool(s.get("dictation_enabled", True)), s.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY)
             s.update(dictation_enabled=bool(d_on.get()), dictation_hotkey=d_key.get().strip(),
+                     dictation_auto_phrases=bool(d_auto.get()),
                      dictation_mode=next((k for k, v in dictation.MODES.items() if v == d_mode.get()),
                                          dictation.DEFAULT_MODE))
             if dict_changed:
