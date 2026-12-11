@@ -278,6 +278,23 @@ def live_target(segments):
     return clean_text([{"text": t} for t in done])
 
 
+def next_live_from(start, segments, rate=RATE):
+    """Новая граница инкрементного распознавания: конец последнего законченного сегмента.
+    Текущий (последний) сегмент не двигаем — его перераспознаём каждый снимок целиком."""
+    if len(segments) > 1 and segments[-2].get("end") is not None:
+        return start + int(segments[-2]["end"] * rate)
+    return start
+
+
+def join_live(committed, suffix):
+    """Сшить уже вставленное по ходу речи с новым куском из следующего распознавания."""
+    if not committed:
+        return suffix
+    if not suffix:
+        return committed
+    return committed + ("" if committed.endswith(" ") else " ") + suffix
+
+
 def plan_update(current, target):
     """Как превратить уже вставленное в поле в новое распознавание: (стереть с конца, вставить).
     current — кусок текущей фразы, который уже стоит в поле."""

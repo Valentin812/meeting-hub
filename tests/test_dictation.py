@@ -140,6 +140,17 @@ class DictationTests(unittest.TestCase):
                                    {"text": "второе ещё не кончилось слово."}]),
             "Первое предложение. второе ещё не")
 
+    def test_live_incremental_helpers(self):
+        self.assertEqual(dictation.join_live("", "привет"), "привет")
+        self.assertEqual(dictation.join_live("привет", ""), "привет")
+        self.assertEqual(dictation.join_live("привет", "мир"), "привет мир")
+        self.assertEqual(dictation.join_live("привет ", "мир"), "привет мир")
+        segs = [{"text": "раз.", "end": 2.0}, {"text": "два три четыре.", "end": 5.0}]
+        self.assertEqual(dictation.next_live_from(0, segs), 2 * dictation.RATE)
+        self.assertEqual(dictation.next_live_from(123, segs), 123 + 2 * dictation.RATE)
+        self.assertEqual(dictation.next_live_from(7, [{"text": "один.", "end": 1.0}]), 7)
+        self.assertEqual(dictation.next_live_from(7, []), 7)
+
     def test_paste_restore_modes(self):
         """restore=False не трогает буфер после вставки (сессия вернёт его сама, один раз в конце)."""
         class FakeRoot:
