@@ -164,7 +164,7 @@ class AppMuter:
 
     def mute_pass(self):
         def visit(pid, proc, vol):
-            if pid in self.muted or not should_mute(proc, self.names, self.all_mode, self.keep):
+            if not should_mute(proc, self.names, self.all_mode, self.keep):
                 return
             if _get_mute(vol):                       # пользователь уже выключил сам — не трогаем
                 return
@@ -199,10 +199,13 @@ class AppMuter:
         return self
 
     def unmute(self):
-        pids = set(self.muted)
+        # Снимаем мьют по именам программ, а не по старым PID: Windows сохраняет
+        # заглушённое состояние приложения, и пересозданные сеансы (новый PID,
+        # следующее голосовое) стартуют уже заглушёнными — их тоже нужно вернуть.
+        names = set(self.muted.values())
 
-        def visit(pid, proc, vol):
-            if pid in pids and _get_mute(vol):
+        def visit(_pid, proc, vol):
+            if proc in names and _get_mute(vol):
                 _set_mute(vol, False)
         try:
             _each_session(visit)
