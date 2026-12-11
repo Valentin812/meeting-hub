@@ -54,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.16"
+APP_VERSION = "7.45.17"
 
 import support
 from support import app_dir, data_dir
@@ -484,6 +484,10 @@ class App(MainWindow):
                 if decision.prev == ENDING and self.detector.last_active_at:
                     cut_at = self.detector.last_active_at + 2.0   # тишину после ухода со встречи не храним
                 self.stop_recording("Встреча завершена", decision.initiator, cut_at=cut_at)
+            elif self.recorder is not None:
+                # Ручная запись продолжается, но встреча кончилась — звук программ возвращаем.
+                self.restore_win_sounds("Встреча закончилась")
+                self.stop_app_mute()
             self.root.after(500, self.resume_after_meeting)
         self._apply_quiet_mode()
         self.refresh_status()
@@ -1777,7 +1781,7 @@ class App(MainWindow):
     def stop_app_mute(self):
         muter, self.app_muter = self.app_muter, None
         if muter is not None:
-            threading.Thread(target=muter.stop, daemon=True).start()
+            muter.stop()        # синхронно: звук программ возвращён до конца остановки записи
 
     def mute_win_sounds(self):
         if not winsounds.supported() or winsounds.is_muted(self.sounds_backup):
@@ -2366,6 +2370,7 @@ class App(MainWindow):
         if getattr(self, "hotkey", None) is not None:
             self.hotkey.stop()
         self.restore_win_sounds("Программа закрыта")
+        self._restore_dnd("Программа закрыта")
         if self.app_muter is not None:
             muter, self.app_muter = self.app_muter, None
             muter.stop()
