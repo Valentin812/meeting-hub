@@ -53,7 +53,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, B
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.13"
+APP_VERSION = "7.45.14"
 
 import support
 from support import app_dir, data_dir
@@ -708,7 +708,7 @@ class App(MainWindow):
         if sessions is None:
             sessions = self._dictation_sessions = {}
         state = sessions[sid] = {"inserted": "", "offset": 0, "hwnd": self.dictation_hwnd,
-                                 "clip": clip, "last_live": 0.0, "pasted": False}
+                                 "clip": clip, "last_live": 0.0, "pasted": False, "live_from": 0, "stable": ""}
         my_cap = self.dictation_cap = dictation.MicCapture(backend).start()
         # Одно маленькое уведомление — без кнопки и без дубля в значке у часов:
         # оно само закроется в _finish_dictation, когда сочетание нажмут ещё раз.
@@ -765,19 +765,29 @@ class App(MainWindow):
         language = None if self.settings.get("language", "ru") == "auto" else self.settings.get("language", "ru")
 
         def work():
-            target, err = "", pre_err
+            target, err, advance, new_stable = "", pre_err, None, None
             if not err:
                 try:
                     engine = getattr(self, "_dictation_engine", None)
                     if engine is None:
                         engine = self._dictation_engine = self.make_asr_engine()
+                    # Живой снимок не перераспознаём целиком: только хвост от конца последнего
+                    # законченного сегмента — иначе на длинной фразе распознавание отстаёт всё сильнее.
+                    start = state.get("live_from", 0) if kind == "live" else 0
+                    piece = samples[start:] if start else samples
                     with self._dictation_load_lock():
-                        segments = (engine.transcribe(samples, language=language or "ru")
-                                    if len(samples) >= dictation.MIN_SEC * dictation.RATE else [])
+                        segments = (engine.transcribe(piece, language=language or "ru")
+                                    if len(piece) >= dictation.MIN_SEC * dictation.RATE else [])
                     segments = [s for s in segments if (s.get("text") or "").strip()]
                     if kind == "live":
                         # Текущий сегмент ещё растёт: печатаем его без последних двух слов (хвост нестабилен).
-                        target = dictation.live_target(segments)
+                        # Растёт только кусок после live_from; уже напечатанный хвост этого сегмента
+                        # заменяется через plan_update в done(), а не дописывается заново.
+                        stable0 = state.get("stable", "")
+                        target = dictation.join_live(stable0, dictation.live_target(segments))
+                        advance = dictation.next_live_from(start, segments)
+                        new_stable = (dictation.join_live(stable0, dictation.clean_text(segments[:-1]))
+                                      if len(segments) > 1 else stable0)
                     else:
                         target = dictation.clean_text(segments)
                         if kind == "final" and not auto:
@@ -827,6 +837,11 @@ class App(MainWindow):
                             self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
                 if kind == "pause":
                     state["offset"] = len(state["inserted"])
+                    state["live_from"] = 0
+                    state["stable"] = ""
+                elif kind == "live" and not err and advance:
+                    state["live_from"] = advance
+                    state["stable"] = new_stable
                 if final:
                     clip, pasted = state["clip"], state.get("pasted", False)
                     self._dictation_sessions.pop(sid, None)
