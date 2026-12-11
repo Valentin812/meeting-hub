@@ -11,7 +11,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from meeting_detector import (MeetingDetector, Observation, IDLE, ASKING, COUNTDOWN, IN_MEETING, ENDING,
-                              suggest_pattern, app_matches, COUNTDOWN_SEC, END_CONFIRM_SEC, END_GRACE_SEC)
+                              suggest_pattern, app_matches, COUNTDOWN_SEC, END_CONFIRM_SEC, END_GRACE_SEC,
+                              DECLINE_COOLDOWN_SEC)
 
 MEET = ("Meet – abc-defg-hij - Google Chrome", "chrome.exe")
 YOUTUBE = ("Музыка — YouTube - Google Chrome", "chrome.exe")
@@ -76,9 +77,43 @@ class Scenario2ChromeWithoutMeeting(unittest.TestCase):
         s.act("answer_ask", False)
         self.assertEqual(s.run(120, windows=[YOUTUBE], mic={"chrome.exe"}), IDLE)
         self.assertEqual(sum(1 for _, n in s.transitions() if n == ASKING), 1)
-        # микрофон отпущен и взят снова — новый вопрос допустим
+        # микрофон отпущен и взят снова — в пределах паузы после «нет» не спрашиваем
         s.run(3, windows=[YOUTUBE], mic=set())
-        self.assertEqual(s.run(10, windows=[YOUTUBE], mic={"chrome.exe"}), ASKING)
+        self.assertEqual(s.run(10, windows=[YOUTUBE], mic={"chrome.exe"}), IDLE)
+        # пауза после отказа вышла — вопрос снова допустим (длинный прогон не делаем:
+        # вопрос без ответа снимается через ASK_TIMEOUT_SEC)
+        self.assertEqual(s.run(DECLINE_COOLDOWN_SEC - 120, windows=[YOUTUBE], mic={"chrome.exe"}), ASKING)
+
+    def test_ignored_browser_title_never_asks(self):
+        # Выученное исключение по заголовку вкладки глушит и вопрос про микрофон браузера
+        s = Sim(MeetingDetector(ignore_patterns=[{"pattern": "музыка - "}]))
+        self.assertEqual(s.run(15, windows=[YOUTUBE], mic={"chrome.exe"}), IDLE)
+        self.assertNotIn(ASKING, [n for _, n in s.transitions()])
+
+    def test_builtin_ignores_messengers_and_web_ai(self):
+        # Настольный Telegram: окно и микрофон вообще не рассматриваются
+        s = Sim()
+        s.run(10, windows=[("Чат с коллегой", "telegram.exe")], mic={"telegram.exe"})
+        self.assertEqual(s.d.state, IDLE)
+        self.assertEqual(s.transitions(), [])
+        # Веб-ИИ во вкладке браузера: вопрос про микрофон не появляется
+        s = Sim()
+        s.run(15, windows=[("Claude - Новая сессия - Claude", "chrome.exe")], mic={"chrome.exe"})
+        self.assertEqual(s.d.state, IDLE)
+        # MAX-web: заголовок ровно MAX игнорируется, а слово max внутри другого заголовка — нет
+        s = Sim()
+        s.run(15, windows=[("MAX - Google Chrome", "chrome.exe")], mic={"chrome.exe"})
+        self.assertEqual(s.d.state, IDLE)
+        s = Sim()
+        s.run(15, windows=[("Maximum security - Google Chrome", "chrome.exe")], mic={"chrome.exe"})
+        self.assertEqual(s.d.state, ASKING)
+        # Веб-чат Этажи игнорируется, а кириллические «Этажи» во встречах — нет
+        s = Sim()
+        s.run(15, windows=[("EtChat - поддержка - Google Chrome", "chrome.exe")], mic={"chrome.exe"})
+        self.assertEqual(s.d.state, IDLE)
+        s = Sim()
+        s.run(15, windows=[("Встреча с Этажи — Толк - Google Chrome", "chrome.exe")], mic={"chrome.exe"})
+        self.assertEqual(s.d.state, ASKING)
 
     def test_question_without_answer_expires(self):
         s = Sim()
@@ -258,6 +293,8 @@ class Helpers(unittest.TestCase):
     def test_suggest_pattern(self):
         self.assertEqual(suggest_pattern("Meet – abc-defg-hij - Google Chrome"), "Meet - ")
         self.assertEqual(suggest_pattern("Телемост - Google Chrome"), "Телемост")
+        # Код комнаты меняется каждую встречу: шаблоном делаем сервис, а не комнату с кодом
+        self.assertEqual(suggest_pattern("Room 1 Ptgvf 3 Y 1 I | MRM meet - Google Chrome"), "| MRM meet")
 
 
 class PatternLabels(unittest.TestCase):
