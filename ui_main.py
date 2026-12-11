@@ -1263,6 +1263,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             anchor="w")
         hint(p, "Если вы выключили микрофон в записи (значок у часов), а потом включили его во встрече и заговорили, "
                 "запись снова будет слышать ваш голос. Без галочки программа только спросит.")
+        q_meet = tk.BooleanVar(value=bool(s.get("quiet_during_meeting", True)))
+        ttk.Checkbutton(p, text="Во время встречи не показывать всплывающие окна и уведомления", variable=q_meet).pack(
+            anchor="w")
+        hint(p, "Свои уведомления программа отложит до конца встречи, системные уведомления Windows "
+                "от других программ будут отключены на время встречи и вернутся после неё.")
         w_snd = tk.BooleanVar(value=bool(s.get("mute_win_sounds", True)))
         ttk.Checkbutton(p, text="Отключать звуки Windows на время записи", variable=w_snd).pack(anchor="w")
         hint(p, "Сообщения и «дзынь» уведомлений Windows не попадут в запись. После записи звуки возвращаются. "
@@ -1529,7 +1534,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                      auto_summary=self.auto_summary.get(), auto_detect=self.auto_detect.get(),
                      auto_pause=self.auto_pause.get(), voices_enabled=bool(voices_on.get()),
                      giga_enabled=bool(g_on.get()), giga_code=g_code.get().strip(),
-                     kanban_auto=bool(k_auto.get()), crm_auto=bool(c_auto.get()), **self._crm_product_choice(c_prod.get()), mute_win_sounds=bool(w_snd.get()), auto_unmute_mic=bool(a_mic.get()), mute_apps=bool(m_apps.get()),
+                     kanban_auto=bool(k_auto.get()), crm_auto=bool(c_auto.get()), **self._crm_product_choice(c_prod.get()), mute_win_sounds=bool(w_snd.get()), quiet_during_meeting=bool(q_meet.get()), auto_unmute_mic=bool(a_mic.get()), mute_apps=bool(m_apps.get()),
                      mute_apps_list=m_list.get().strip() or appmute.DEFAULT_LIST, mute_apps_all=bool(m_all.get()),
                      privacy_mask=bool(p_mask.get()),
                      kanban_transcript=bool(k_text.get()), privacy_words=p_words.get().strip())
@@ -1541,6 +1546,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self.apply_theme(new_theme)
                 theme_changed = False
             self.save_settings()
+            if hasattr(self, "_apply_quiet_mode"):
+                self._apply_quiet_mode()      # галочка могла включиться/выключиться прямо во время встречи
             tq = getattr(self, "tq", None)
             if tq is not None:
                 tq.language = None if lang.get() == "auto" else lang.get()
