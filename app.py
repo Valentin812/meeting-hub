@@ -48,12 +48,12 @@ import google_calendar
 import tray as tray_mod
 import theme
 from ui_main import MainWindow
-from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, STATE_LABELS, BROWSERS, MEETING_APPS,
+from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_PATTERNS, STATE_LABELS, BROWSERS, MEETING_APPS,
                               IDLE, ASKING, COUNTDOWN, IN_MEETING, ENDING,
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.14"
+APP_VERSION = "7.45.15"
 
 import support
 from support import app_dir, data_dir
@@ -98,6 +98,7 @@ class MeetingPrompt(tk.Toplevel):
         self.body = ttk.Label(box, wraplength=400, justify="left")
         self.body.pack(anchor="w", pady=(4, 8))
         self.remember = tk.BooleanVar(value=False)
+        self.forget = tk.BooleanVar(value=True)
         self.pattern = tk.StringVar()
         if kind == ASKING:
             self._build_learning(box)
@@ -108,7 +109,7 @@ class MeetingPrompt(tk.Toplevel):
             ttk.Button(bar, text="Начать сейчас", command=lambda: app.user_action("start_now")).pack(side="left", padx=6)
         elif kind == ASKING:
             ttk.Button(bar, text="Да, это встреча", command=self.answer_yes).pack(side="left")
-            ttk.Button(bar, text="Нет", command=lambda: app.user_action("answer_ask", False)).pack(side="left", padx=6)
+            ttk.Button(bar, text="Нет", command=self.answer_no).pack(side="left", padx=6)
         elif kind == ENDING:
             ttk.Button(bar, text="Нет, встреча идёт", command=lambda: app.user_action("keep_meeting")).pack(side="left")
             ttk.Button(bar, text="Завершить сейчас", command=lambda: app.user_action("end_now")).pack(side="left", padx=6)
@@ -134,14 +135,19 @@ class MeetingPrompt(tk.Toplevel):
         combo.pack(fill="x")
         ttk.Label(learn, text="Шаблон заголовка (без кода комнаты):").pack(anchor="w", pady=(6, 0))
         ttk.Entry(learn, textvariable=self.pattern, width=54).pack(fill="x")
+        ttk.Checkbutton(learn, text="Больше не спрашивать про это окно (при ответе «Нет»)",
+                        variable=self.forget).pack(anchor="w", pady=(6, 0))
 
         def pick(_event=None):
             self.pattern.set(suggest_pattern(combo.get()))
             self.remember.set(True)
         combo.bind("<<ComboboxSelected>>", pick)
-        if cand is not None and cand.kind == "window_only" and titles:
+        if titles:
             combo.current(0)
-            pick()
+            if cand is not None and cand.kind == "window_only":
+                pick()
+            else:
+                self.pattern.set(suggest_pattern(combo.get()))
 
     def answer_yes(self):
         if self.remember.get() and self.pattern.get().strip():
@@ -149,6 +155,13 @@ class MeetingPrompt(tk.Toplevel):
             self.app.add_pattern(self.pattern.get(), cand.label if cand and cand.kind != "browser_mic" else "",
                                  "meeting", example=cand.title if cand else "")
         self.app.user_action("answer_ask", True)
+
+    def answer_no(self):
+        if self.forget.get() and self.pattern.get().strip():
+            cand = self.app.detector.candidate
+            self.app.add_pattern(self.pattern.get(), "", "ignore",
+                                 example=cand.title if cand else "")
+        self.app.user_action("answer_ask", False)
 
     def set_text(self, head, body):
         self.head.config(text=head)
@@ -2179,6 +2192,9 @@ class App(MainWindow):
                 tree.insert("", "end", values=(p["pattern"], p.get("label", ""), "встреча", "ваш"))
             for p in self.store.ignore_patterns():
                 tree.insert("", "end", values=(p["pattern"], p.get("label", ""), "исключение", "ваш"))
+            for p in DEFAULT_IGNORE_PATTERNS:
+                text = (p["pattern"] + " (точно)") if isinstance(p, dict) else p
+                tree.insert("", "end", values=(text, "мессенджеры и веб-ИИ", "исключение", "встроенный"))
 
         def add(kind):
             value = simpledialog.askstring("Шаблон", "Часть заголовка окна (минимум 3 символа):", parent=win)

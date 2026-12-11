@@ -57,6 +57,25 @@ MEETING_APPS = {
 # Своё приложение никогда не считается участником встречи.
 OWN_PROCESSES = {"python.exe", "pythonw.exe", "meetinghub.exe"}
 
+# Мессенджеры для личной переписки и голосовых сообщений: их окна и микрофон
+# никогда не считаются встречей (встроенное исключение, в журнал не попадает).
+IGNORED_PROCESSES = {"telegram.exe", "max.exe"}
+
+# Веб-службы, где микрофон нужен не для встреч: голосовые сообщения и веб-ИИ.
+# Заголовок вкладки с такой подстрокой не считается встречей и не вызывает вопрос.
+# «max» — только точное совпадение с заголовком (web.max.ru), подстрока слишком широкая.
+DEFAULT_IGNORE_PATTERNS = [
+    "echat", "etchat", "etagi",
+    "telegram",
+    "гигачат",
+    "gigachat",
+    "claude",
+    "codex",
+    "chatgpt",
+    {"pattern": "max", "exact": True},
+    "max messenger",
+]
+
 # strict=True — заголовок сам по себе указывает на комнату встречи,
 # поэтому такое окно без микрофона может вызвать вопрос «это встреча?».
 DEFAULT_PATTERNS = [
@@ -79,6 +98,7 @@ STRONG_STABLE_SEC = 2    # сильный сигнал должен держат
 WEAK_STABLE_SEC = 4      # браузер держит микрофон без известного окна
 WINDOW_ONLY_SEC = 20     # окно комнаты открыто, микрофон выключен
 ASK_TIMEOUT_SEC = 60     # вопрос «это встреча?» без ответа снимается
+DECLINE_COOLDOWN_SEC = 1800  # после «нет» не спрашиваем про то же самое полчаса
 
 _DASHES = re.compile(r"[‒–—―−]")
 _SPACES = re.compile(r"\s+")
@@ -104,9 +124,14 @@ def suggest_pattern(title):
     """Предложить шаблон по заголовку окна: убрать имя браузера и код комнаты.
 
     «Meet – abc-defg-hij - Google Chrome» → «Meet - ».
+    «Room 1 Ptgvf 3 Y 1 I | MRM meet - Google Chrome» → «| MRM meet» (код комнаты
+    меняется каждую встречу — шаблоном делаем сервис, а не комнату с кодом).
     Пользователь всё равно видит и правит шаблон перед сохранением.
     """
     base = strip_browser_suffix(title)
+    room = re.match(r"^(?:room|комната)\s+.+?\s*\|\s*(.+)$", base, re.IGNORECASE)
+    if room:
+        return "| " + room.group(1).strip()
     match = re.match(r"^(.{3,}?)\s+[-|:]\s+", base)
     if match:
         sep = re.search(r"\s+([-|:])\s+", base[len(match.group(1)):]).group(1)
@@ -162,6 +187,10 @@ class Candidate:
     def key(self):
         if self.kind == "window_only":
             return ("win", normalize(self.title))
+        if self.kind == "browser_mic":
+            # Микрофон браузера сам по себе ни о чём не говорит: различаем по вкладке,
+            # иначе отказ на одной вкладке глушил вопросы про все остальные.
+            return ("mic", (self.app or "").lower() + "|" + normalize(self.title))
         return ("mic", (self.app or "").lower())
 
 
@@ -197,6 +226,8 @@ class MeetingDetector:
         self.strong_key = None
         self.weak_since = {}
         self.asked = set()             # о чём уже спрашивали, пока сигнал не исчезнет
+        self.declined = {}             # ключ кандидата -> момент ответа «нет» (пауза перед повтором)
+        self._now = 0.0                # время последнего наблюдения (для answer_ask без now)
         self.suppress_auto = False     # после отмены/ручного завершения ждём, пока сигналы исчезнут
         self.seen_active = False       # во время встречи хотя бы раз видели сигналы
         self.inactive_since = None
@@ -216,13 +247,26 @@ class MeetingDetector:
             merged.append({"pattern": norm, "label": item.get("label") or item.get("pattern", "").strip(),
                            "strict": bool(item.get("strict", True)), "start": bool(item.get("start", False))})
         self.patterns = merged
-        self.ignore = [normalize(p.get("pattern", "") if isinstance(p, dict) else p)
-                       for p in ignore_patterns]
-        self.ignore = [p for p in self.ignore if len(p.strip()) >= 3]
+        self.ignore = []
+        for item in list(DEFAULT_IGNORE_PATTERNS) + list(ignore_patterns):
+            if isinstance(item, dict):
+                pat, exact = normalize(item.get("pattern", "")), bool(item.get("exact", False))
+            else:
+                pat, exact = normalize(item), False
+            if len(pat.strip()) >= 2:
+                self.ignore.append((pat, exact))
+
+    def _ignored(self, title):
+        low = normalize(title)
+        if not low:
+            return False
+        base = normalize(strip_browser_suffix(title))
+        return any(low == pat or base == pat if exact else pat in low
+                   for pat, exact in self.ignore)
 
     def match_title(self, title):
         low = normalize(title)
-        if not low or any(p in low for p in self.ignore):
+        if not low or self._ignored(title):
             return None
         # Самый длинный (самый конкретный) подходящий шаблон: выученный «… | mrm meet» важнее общего «meet - ».
         found = [item for item in self.patterns
@@ -234,7 +278,7 @@ class MeetingDetector:
         hits = []
         for title, proc in obs.windows:
             proc = (proc or "").lower()
-            if proc in OWN_PROCESSES:
+            if proc in OWN_PROCESSES or proc in IGNORED_PROCESSES:
                 continue
             item = self.match_title(title)
             if item:
@@ -242,7 +286,8 @@ class MeetingDetector:
 
         mic = None
         if obs.mic is not None:
-            mic = {m.lower() for m in obs.mic if m and not any(app_matches(o, m) for o in OWN_PROCESSES)}
+            mic = {m.lower() for m in obs.mic
+                   if m and not any(app_matches(o, m) for o in OWN_PROCESSES | IGNORED_PROCESSES)}
 
         strong = None
         weak = []
@@ -262,7 +307,11 @@ class MeetingDetector:
             if strong is None:
                 for m in sorted(mic):
                     if m in BROWSERS:
-                        weak.append(Candidate("browser_mic", m, self._browser_title(obs, m), m))
+                        title = self._browser_title(obs, m)
+                        # Вкладку из исключений (в том числе встроенных служб) не спрашиваем снова.
+                        if title and self._ignored(title):
+                            continue
+                        weak.append(Candidate("browser_mic", m, title, m))
         if strong is None:
             for title, proc, item in hits:
                 if item["strict"] and proc in BROWSERS:
@@ -302,6 +351,9 @@ class MeetingDetector:
     def update(self, obs):
         """Обработать наблюдение. Возвращает список переходов (обычно пустой)."""
         now = obs.now
+        self._now = now
+        if len(self.declined) > 50:
+            self.declined = {k: v for k, v in self.declined.items() if now - v < DECLINE_COOLDOWN_SEC}
         out = []
         strong, weak, hits, mic = self.evaluate(obs)
         self.last_signals = {"strong": strong, "weak": weak, "hits": hits, "mic": mic}
@@ -339,6 +391,8 @@ class MeetingDetector:
                 need = WINDOW_ONLY_SEC if c.kind == "window_only" else WEAK_STABLE_SEC
                 if c.key() in self.asked or now - self.weak_since[c.key()] < need:
                     continue
+                if now - self.declined.get(c.key(), -1e18) < DECLINE_COOLDOWN_SEC:
+                    continue             # недавно отвечали «нет» про это же — не дёргаем снова
                 self.asked.add(c.key())
                 self.candidate = c
                 self.ask_until = now + ASK_TIMEOUT_SEC
@@ -428,6 +482,8 @@ class MeetingDetector:
             return None
         if is_meeting:
             return self._enter_meeting("Встреча начата", "Пользователь подтвердил: это встреча", "user")
+        if self.candidate is not None:
+            self.declined[self.candidate.key()] = self._now if now is None else now
         return self._go(IDLE, "Не встреча", "Пользователь ответил: это не встреча", "user")
 
     def keep_meeting(self, now=None):
