@@ -42,6 +42,7 @@ import ai_setup
 import updater
 import privacy
 import winsounds
+import dnd
 import dictation
 import appmute
 import google_calendar
@@ -53,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.15"
+APP_VERSION = "7.45.16"
 
 import support
 from support import app_dir, data_dir
@@ -401,11 +402,15 @@ class App(MainWindow):
         import shutil
         shutil.rmtree(here / "updates", ignore_errors=True)          # установщик прошлого обновления
         self.sounds_backup = here / "win_sounds_backup.json"
+        self.toasts_backup = here / "win_toasts_backup.json"
+        self._deferred_toasts = []
         self.apps_backup = here / "muted_apps_backup.json"
         self.app_muter = None
         if winsounds.supported():
             self.restore_win_sounds("После прошлого запуска звуки были отключены — возвращаю")
             threading.Thread(target=lambda: appmute.restore_backup(self.apps_backup, self.log), daemon=True).start()
+        if dnd.supported():
+            self._restore_dnd("После прошлого запуска уведомления были отключены — возвращаю")
         self.root.after(5000, self.backfill_titles)
         self.root.after(8000, self.demote_unsure_voices)
         self.root.after(20 * 1000, self.catch_up_transcription)
@@ -480,6 +485,7 @@ class App(MainWindow):
                     cut_at = self.detector.last_active_at + 2.0   # тишину после ухода со встречи не храним
                 self.stop_recording("Встреча завершена", decision.initiator, cut_at=cut_at)
             self.root.after(500, self.resume_after_meeting)
+        self._apply_quiet_mode()
         self.refresh_status()
         self.refresh_prompt()
 
@@ -1295,7 +1301,16 @@ class App(MainWindow):
 
     def toast(self, text, path=None, seconds=25, action=None, compact=False):
         """Небольшое окно в углу экрана: не мешает, закрывается само.
-        compact=True — совсем маленькое, без кнопки «Закрыть» (для голосового ввода)."""
+        compact=True — совсем маленькое, без кнопки «Закрыть» (для голосового ввода).
+        Во время встречи (если не отключено в настройках) обычные уведомления
+        откладываются до её конца — всплывающие окна на общем экране не нужны."""
+        if not compact and self._quiet_enabled() and self.detector.in_meeting:
+            queue = getattr(self, "_deferred_toasts", None)
+            if queue is None:
+                queue = self._deferred_toasts = []
+            if len(queue) < 10:
+                queue.append((text, path, seconds, action))
+            return None
         try:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
@@ -1744,9 +1759,8 @@ class App(MainWindow):
             self.mute_win_sounds()
         if self.settings.get("mute_apps", True):
             self.start_app_mute()
-        if self.tray is not None:
-            self.tray.notify("Идёт запись встречи. Остановить: правая кнопка по значку у часов → «Остановить запись».",
-                             "Meeting Hub: запись")
+        self._tray_notify("Идёт запись встречи. Остановить: правая кнопка по значку у часов → «Остановить запись».",
+                          "Meeting Hub: запись")
         self.refresh_status()
 
     def start_app_mute(self):
@@ -1789,6 +1803,56 @@ class App(MainWindow):
 
     def sounds_are_muted(self):
         return winsounds.is_muted(self.sounds_backup) or self.app_muter is not None
+
+    # ---------- Не беспокоить во время встречи ----------
+    def _quiet_enabled(self):
+        return bool(self.settings.get("quiet_during_meeting", True))
+
+    def _apply_quiet_mode(self):
+        """Встреча идёт — системные уведомления выключены, свои отложены. Встреча кончилась — всё вернуть."""
+        if self._quiet_enabled() and self.detector.in_meeting:
+            self._enable_dnd()
+            return
+        self._restore_dnd()
+        self._flush_deferred_toasts()
+
+    def _enable_dnd(self):
+        backup = getattr(self, "toasts_backup", None)
+        if backup is None or not dnd.supported() or dnd.is_quiet(backup):
+            return
+        try:
+            n = dnd.enable(backup)
+        except Exception:
+            self.log.exception("Уведомления Windows не отключены")
+            return
+        if n:
+            self._journal_note("Уведомления Windows отключены", "На время встречи", "auto")
+
+    def _restore_dnd(self, why=""):
+        backup = getattr(self, "toasts_backup", None)
+        if backup is None or not dnd.supported() or not dnd.is_quiet(backup):
+            return
+        try:
+            n = dnd.restore(backup)
+        except Exception:
+            self.log.exception("Уведомления Windows не восстановлены")
+            return
+        if n:
+            self._journal_note("Уведомления Windows включены", why or "Встреча закончилась", "auto")
+
+    def _flush_deferred_toasts(self):
+        queue = getattr(self, "_deferred_toasts", None)
+        if not queue:
+            return
+        self._deferred_toasts = []
+        for text, path, seconds, action in queue:
+            self.toast(text, path=path, seconds=seconds, action=action)
+
+    def _tray_notify(self, text, title="Meeting Hub"):
+        if self._quiet_enabled() and self.detector.in_meeting:
+            return
+        if self.tray is not None:
+            self.tray.notify(text, title)
 
     def toggle_win_sounds(self):
         """Из меню значка: вручную включить звуки на время записи или снова отключить."""
@@ -2255,8 +2319,8 @@ class App(MainWindow):
             if not self.settings.get("tray_hint_shown"):
                 self.settings["tray_hint_shown"] = True
                 self.save_settings()
-                self.tray.notify("Meeting Hub работает в фоне и продолжает замечать встречи. "
-                                 "Открыть или выйти — через значок у часов.")
+                self._tray_notify("Meeting Hub работает в фоне и продолжает замечать встречи. "
+                                  "Открыть или выйти — через значок у часов.")
             return
         self.quit_app()
 
