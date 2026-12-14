@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """Миграция и сохранность данных обучения на реальном файле v4.9 из репозитория."""
-import copy
 import json
-import os
 import shutil
 import sys
 import tempfile
@@ -56,6 +54,15 @@ class Migration(unittest.TestCase):
         self.assertEqual(len(reloaded.meeting_patterns()), 1)
         det = MeetingDetector(reloaded.meeting_patterns(), reloaded.ignore_patterns())
         self.assertIsNotNone(det.match_title("Видеовстреча - Комната 1 - Google Chrome"))
+
+    def test_declined_window_is_not_an_exclusion_for_the_whole_service(self):
+        store = TrainingStore(self.path)
+        store.add_pattern("Meet – demo", kind="ignore", source="window")
+        reloaded = TrainingStore(self.path)
+        det = MeetingDetector(reloaded.meeting_patterns(), reloaded.ignore_patterns())
+        self.assertIsNone(det.match_title("Meet - demo - Google Chrome"))
+        self.assertIsNotNone(det.match_title("Meet - demo2 - Google Chrome"))
+        self.assertIsNotNone(det.match_title("Meet - новая встреча - Google Chrome"))
 
     def test_journal_labels_persist(self):
         store = TrainingStore(self.path)

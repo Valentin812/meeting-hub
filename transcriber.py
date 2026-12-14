@@ -124,10 +124,11 @@ class LocalWhisper:
 
     name = "local"
 
-    def __init__(self, model_dir, size=DEFAULT_MODEL, threads=2):
+    def __init__(self, model_dir, size=DEFAULT_MODEL, threads=2, *, dictating=False):
         self.model_dir = Path(model_dir)
         self.size = size
         self.threads = threads
+        self.dictating = dictating
         self.model = None
 
     @staticmethod
@@ -171,13 +172,18 @@ class LocalWhisper:
         """Вернуть сегменты [{'start','end','text'}]. should_stop() вызывается между сегментами."""
         self.load()
         segments, _info = self.model.transcribe(
-            samples, language=language or None, beam_size=1, vad_filter=True,
+            samples, language=language or None, beam_size=1, vad_filter=not self.dictating,
+            word_timestamps=self.dictating,
             vad_parameters={"min_silence_duration_ms": 700}, condition_on_previous_text=False)
         out = []
         for seg in segments:          # генератор: следующий сегмент считается только по запросу
             if should_stop is not None:
                 should_stop(float(seg.end))      # позиция в секундах — для процента готовности
             text = seg.text.strip()
+            if self.dictating and getattr(seg, "words", None):
+                out.extend({"text": w.word.strip(), "start": float(w.start), "end": float(w.end), "word": True}
+                           for w in seg.words if w.word.strip())
+                continue
             if text:
                 out.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2), "text": text})
         return out

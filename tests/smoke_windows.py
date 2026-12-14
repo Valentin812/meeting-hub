@@ -132,7 +132,10 @@ def check_ui():
         shutil.copy(ROOT / name, work / name)
     shutil.copy(ROOT / "tests" / "data" / "meeting_hub_training_v49.json", work / "meeting_hub_training.json")
     # Первый запуск: мастер откроется сам; согласие на запись даём заранее, чтобы не было модального вопроса.
-    (work / "meeting_hub_settings.json").write_text('{"recording_consent": true}', encoding="utf-8")
+    (work / "meeting_hub_settings.json").write_text(
+        '{"recording_consent":true,"mute_apps":false,"mute_win_sounds":false,"quiet_during_meeting":false,'
+        '"dictation_enabled":false,"check_updates":false,"auto_transcribe":false,"auto_detect":false}',
+        encoding="utf-8")
     sys.path.insert(0, str(work))
     import tkinter as tk
     import importlib

@@ -111,6 +111,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(e.model.calls, 2)
 
+    def test_quiet_dictation_bypasses_meeting_splitter(self):
+        engine = self.engine()
+        soft = tone(1, amp=0.002)
+        self.assertEqual(engine.transcribe(soft), [])
+        engine.dictating = True
+        self.assertEqual(engine.transcribe(soft)[0]["text"], "привет мир")
+
+    def test_dictation_word_boundaries_come_from_model(self):
+        result = type("Result", (), {"text": "да да", "tokens": list("да да"),
+                                     "timestamps": [0.1, 0.2, 0.4, 0.5, 0.6]})
+        words = gigaam.dictation_words(result, 0.8)
+        self.assertEqual([w["text"] for w in words], ["да", "да"])
+        self.assertEqual(words[0]["end"], 0.4)
+        self.assertEqual(words[1]["start"], 0.5)
+
+    def test_long_pause_is_not_part_of_the_preceding_word(self):
+        result = type("Result", (), {"text": "да нет", "tokens": list("да нет"),
+                                     "timestamps": [0.1, 0.2, 1.2, 1.3, 1.4, 1.5]})
+        words = gigaam.dictation_words(result, 2.5)
+        self.assertLess(words[0]["end"], 0.4)
+        self.assertLess(words[-1]["end"], 1.7)
+
     def test_download_files(self):
         import tempfile
         asked = []

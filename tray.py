@@ -61,13 +61,16 @@ class Tray:
                  on_mute=lambda: None, is_muted=lambda: False,
                  on_mute_system=lambda: None, is_system_muted=lambda: False,
                  on_confidential=lambda: None, is_confidential=lambda: False,
-                 on_sounds=None, sounds_muted=lambda: False, on_dictate=None):
+                 on_sounds=None, sounds_muted=lambda: False, on_dictate=None,
+                 on_restore=None, in_meeting=lambda: False, on_hold_mic=None, on_copy_dictation=None):
         self.on_open, self.on_record, self.on_quit = on_open, on_record, on_quit
         self.on_mute, self.is_muted = on_mute, is_muted
         self.on_mute_system, self.is_system_muted = on_mute_system, is_system_muted
         self.on_confidential, self.is_confidential = on_confidential, is_confidential
         self.on_sounds, self.sounds_muted = on_sounds, sounds_muted
         self.on_dictate = on_dictate
+        self.on_copy_dictation = on_copy_dictation
+        self.on_restore, self.in_meeting, self.on_hold_mic = on_restore, in_meeting, on_hold_mic
         self.is_recording = is_recording
         self.elapsed = elapsed
         self.icon = None
@@ -118,6 +121,8 @@ class Tray:
         menu = pystray.Menu(
             pystray.MenuItem(lambda _i: self.rec_label(self.elapsed()), lambda *_: None, enabled=False, visible=rec),
             pystray.MenuItem(lambda _i: self.mute_label(self.is_muted()), lambda *_: self.on_mute(), visible=rec),
+            pystray.MenuItem("Выключить микрофон в записи до ручного включения", lambda *_: self.on_hold_mic(),
+                             visible=lambda _i: rec() and self.on_hold_mic is not None),
             pystray.MenuItem(lambda _i: self.system_label(self.is_system_muted()), lambda *_: self.on_mute_system(),
                              visible=rec),
             pystray.MenuItem(lambda _i: self.confidential_label(self.is_confidential()),
@@ -128,7 +133,11 @@ class Tray:
             pystray.MenuItem("Открыть Meeting Hub", lambda *_: self.on_open(), default=True),
             pystray.MenuItem("🎙 Голосовой ввод (начать / вставить)", lambda *_: self.on_dictate(),
                              visible=lambda _i: self.on_dictate is not None),
+            pystray.MenuItem("Скопировать последнюю диктовку", lambda *_: self.on_copy_dictation(),
+                             visible=lambda _i: self.on_copy_dictation is not None),
             pystray.MenuItem("● Начать запись", lambda *_: self.on_record(), visible=lambda _i: not rec()),
+            pystray.MenuItem("Восстановить звук и уведомления", lambda *_: self.on_restore(),
+                             visible=lambda _i: not rec() and not self.in_meeting() and self.on_restore is not None),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Выход", lambda *_: self.on_quit()),
         )
@@ -145,7 +154,7 @@ class Tray:
             muted = bool(rec and self.is_muted())
             sys_muted = bool(rec and self.is_system_muted())
             conf = bool(rec and self.is_confidential())
-            key = (rec, int(self.elapsed() // 60) if rec else None, muted, sys_muted, conf,
+            key = (rec, self.in_meeting(), int(self.elapsed() // 60) if rec else None, muted, sys_muted, conf,
                    bool(rec and self.on_sounds is not None and self.sounds_muted()))
             if key != self._menu_key:               # меню Windows строится заранее — обновляем при смене
                 self._menu_key = key

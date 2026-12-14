@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -83,6 +84,92 @@ class AppMuteTests(unittest.TestCase):
     def test_restore_backup_without_windows(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(appmute.restore_backup(Path(d) / "none.json"), 0)
+
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.backup = Path(folder.name) / "backup.json"
+        self.active = []
+        self.muter = appmute.AppMuter(self.backup, ["telegram.exe"])
+
+        def each(visit):
+            for vol in self.active:
+                visit(42, "telegram.exe", vol)
+
+        self.enterContext(mock.patch.object(appmute, "_each_session", each))
+        self.enterContext(mock.patch.object(appmute, "_get_mute", lambda v: v.muted))
+        self.enterContext(mock.patch.object(appmute, "_set_mute", lambda v, m: setattr(v, "muted", m)))
+
+    def session(self, instance, muted=False, device="колонки"):
+        vol = SimpleNamespace(session=device, instance=instance, muted=muted, primary=True)
+        self.active.append(vol)
+        return vol
+
+    def test_device_missing_then_returns_as_secondary(self):
+        old = self.session("первый")
+        self.muter.mute_pass()
+        self.active.clear()
+        self.muter.unmute()
+        self.assertTrue(old.muted)
+        self.assertEqual(appmute.pending_names(self.backup), ["telegram.exe"])
+        other = self.session("другой", True, "гарнитура")
+        self.assertEqual(appmute.restore_backup(self.backup), 0)
+        self.assertTrue(self.backup.exists())
+        old.primary = False
+        self.active.append(old)
+        self.assertEqual(appmute.restore_backup(self.backup), 1)
+        self.assertFalse(old.muted)
+        self.assertTrue(other.muted)
+        self.assertFalse(self.backup.exists())
+
+    def test_preexisting_mute_survives_same_process_and_device(self):
+        ours = self.session("первый")
+        manual = self.session("второй", True)
+        self.muter.mute_pass()
+        self.active.remove(ours)
+        self.muter.unmute()
+        self.assertTrue(manual.muted)
+        self.active.append(ours)
+        appmute.restore_backup(self.backup)
+        self.assertTrue(manual.muted)
+        self.assertFalse(ours.muted)
+
+    def test_keep_backup_on_core_audio_error_and_unconfirmed_change(self):
+        vol = self.session("первый")
+        self.muter.mute_pass()
+        with mock.patch.object(appmute, "_each_session", side_effect=OSError):
+            self.muter.unmute()
+        self.assertTrue(self.backup.exists())
+        with mock.patch.object(appmute, "_set_mute"):
+            self.assertEqual(appmute.restore_backup(self.backup), 0)
+        self.assertTrue(self.backup.exists())
+        self.assertEqual(appmute.restore_backup(self.backup), 1)
+        self.assertFalse(vol.muted)
+
+    def test_no_muting_if_backup_cannot_be_saved(self):
+        vol = self.session("первый")
+        with mock.patch.object(appmute, "_save", side_effect=PermissionError):
+            self.muter.mute_pass()
+        self.assertFalse(vol.muted)
+
+    def test_legacy_and_pending_survive_next_recording(self):
+        self.backup.write_text('["telegram.exe"]', encoding="utf-8")
+        self.assertEqual(appmute.restore_backup(self.backup), 0)
+        self.assertTrue(self.backup.exists())
+        vol = self.session("новый", True)
+        self.assertEqual(appmute.restore_backup(self.backup), 1)
+        self.assertFalse(vol.muted)
+        self.muter.mute_pass()
+        self.active.clear()
+        self.muter.unmute()
+        other = self.session("другой", False, "наушники")
+        next_muter = appmute.AppMuter(self.backup, ["telegram.exe"])
+        next_muter.mute_pass()
+        self.active.append(vol)
+        next_muter.unmute()
+        self.assertFalse(vol.muted or other.muted)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import time
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -79,6 +80,34 @@ class Base(unittest.TestCase):
 
 
 class Realtime(Base):
+    def test_disconnect_after_open_retries_and_marks_failed(self):
+        source = mock.Mock(device="устройство")
+        source.read.side_effect = OSError("отключено")
+        rec = AudioRecorder(self.dir, Backend(dict.fromkeys(rec_mod.SOURCES, source)), rate=RATE)
+        rec.start()
+        for thread in rec._capture:
+            thread.join(4)
+        self.assertTrue(all(info["ended"] and info["error"] and not info["received"]
+                            for info in rec.health().values()))
+        result = rec.stop()
+        self.assertGreater(source.read.call_count, 2)
+        self.assertTrue(result["no_audio_sources"])
+        self.assertEqual(json.loads(result["path"].with_suffix(".json").read_text(encoding="utf-8"))["status"],
+                         "failed")
+
+    def test_stop_boundary_and_active_recording_protection(self):
+        now = [100.0]
+        rec = AudioRecorder(self.dir, Backend({}, fail=rec_mod.SOURCES), rate=RATE, clock=lambda: now[0])
+        rec.start()
+        rec.write_block("mic", 101.0, np.full(RATE, 0.3))
+        now[0] = 101.0
+        rec.request_stop()
+        self.assertEqual(recover_unfinished(self.dir, RATE), [])
+        now[0] += 5.5
+        result = rec.stop()
+        self.assertEqual(result["duration"], 1.0)
+        self.assertEqual(len(read_stereo(result["path"])[0]), RATE)
+
     def test_both_sources_recorded_to_stereo(self):
         rec = AudioRecorder(self.dir, Backend({"mic": ToneSource(0.5), "system": ToneSource(-0.25)}),
                             rate=RATE, block_sec=0.1)
@@ -273,8 +302,43 @@ class MergeAndRecovery(Base):
         self._mono(self.dir / f"{stem}.mic.part.wav", RATE, 500)
         self.assertEqual(len(recover_unfinished(self.dir, RATE)), 1)
 
+    def test_failed_read_keeps_both_tracks_for_retry(self):
+        paths = [self.dir / f"call.{n}.part.wav" for n in rec_mod.SOURCES]
+        for path in paths:
+            self._mono(path, RATE, 400)
+        real_open = wave.open
+
+        def denied(path, mode):
+            if Path(path) == paths[1] and mode == "rb":
+                raise PermissionError
+            return real_open(path, mode)
+
+        with mock.patch.object(wave, "open", side_effect=denied):
+            self.assertEqual(recover_unfinished(self.dir, RATE), [])
+        self.assertTrue(all(p.exists() for p in paths))
+        self.assertFalse((self.dir / "call.wav").exists())
+        self.assertEqual(len(recover_unfinished(self.dir, RATE)), 1)
+
+    def test_empty_truncated_or_unwritable_recording_keeps_sources(self):
+        path = self.dir / "call.mic.part.wav"
+        for frames, trim in [(0, 0), (RATE, 1), (RATE, 0)]:
+            self._mono(path, frames, 500)
+            if trim:
+                path.write_bytes(path.read_bytes()[:-trim])
+            with mock.patch.object(Path, "write_text", side_effect=PermissionError) as write:
+                self.assertEqual(recover_unfinished(self.dir, RATE), [])
+                self.assertEqual(write.called, bool(frames and not trim))
+            self.assertTrue(path.exists())
+            self.assertFalse((self.dir / "call.wav").exists())
+        self.assertEqual(len(recover_unfinished(self.dir, RATE)), 1)
+
 
 class Guards(Base):
+    def test_minutes_reserve_space_for_final_mix(self):
+        free = rec_mod.MIN_FREE_BYTES + RATE * 4 * (120 + 60)
+        with mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=free)):
+            self.assertEqual(rec_mod.minutes_available(self.dir, 60, RATE), 1)
+
     def test_low_disk_space_refused(self):
         old = rec_mod.MIN_FREE_BYTES
         rec_mod.MIN_FREE_BYTES = 10 ** 18

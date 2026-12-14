@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import privacy
 
 RATE = 16000
 BLOCK_SEC = 0.25
@@ -39,6 +40,60 @@ MAX_GAP_SEC = 12 * 3600
 
 class RecorderError(Exception):
     pass
+
+
+class ExclusiveUse:
+    """Запись и восстановление одного файла не должны идти одновременно.
+    В Windows именованный объект освобождается системой и при аварийном выходе.
+    """
+    _local = set()
+    _guard = threading.Lock()
+
+    def __init__(self, path):
+        self.key = str(Path(path).resolve()).casefold()
+        self.handle = None
+
+    def acquire(self):
+        if os.name == "nt":
+            import ctypes
+            import hashlib
+            self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = self.kernel.CreateMutexW
+            create.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            create.restype = ctypes.c_void_p
+            self.kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            name = "Local\\MeetingHub-" + hashlib.sha256(self.key.encode()).hexdigest()
+            ctypes.set_last_error(0)
+            self.handle = create(None, False, name)
+            if not self.handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                self.close()
+                return False
+        else:
+            with self._guard:
+                if self.key in self._local:
+                    return False
+                self._local.add(self.key)
+                self.handle = True
+        return True
+
+    def close(self):
+        if self.handle:
+            if os.name == "nt":
+                self.kernel.CloseHandle(self.handle)
+            else:
+                with self._guard:
+                    self._local.discard(self.key)
+            self.handle = None
+
+
+def minutes_available(folder, elapsed=0, rate=RATE):
+    """Оценка с запасом на сведение: две временные дорожки плюс готовый стереофайл."""
+    path = Path(folder)
+    free = shutil.disk_usage(path if path.is_dir() else path.parent).free
+    stereo_per_sec = rate * 4
+    return max(0, free - MIN_FREE_BYTES - int(elapsed * stereo_per_sec)) / (2 * stereo_per_sec * 60)
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +341,17 @@ class _PortAudioSource:
         try:
             data = self.q.get(timeout=0.5)
         except queue.Empty:
+            if not self.stream.is_active():
+                raise RecorderError("аудиоустройство отключено")
             return None          # тишина в loopback: данных нет — заполнит выравнивание по часам
+        return self._convert(data)
+
+    def drain(self):
+        """Забрать уже полученные к моменту остановки блоки, не ожидая новых."""
+        for _ in range(self.q.qsize()):
+            yield self._convert(self.q.get_nowait())
+
+    def _convert(self, data):
         arr = np.frombuffer(data, dtype=np.float32)
         if self.channels > 1:
             arr = arr.reshape(-1, self.channels).mean(axis=1)
@@ -382,6 +447,9 @@ class _Track:
         self.device = ""
         self.error = ""
         self.started = False
+        self.ended = False
+        self.disk_error = ""
+        self.interruption = ""
         self.last_data = None
 
     def write_samples(self, samples):
@@ -400,8 +468,8 @@ class _Track:
     def close(self):
         try:
             self.w.close()
-        except Exception:
-            pass
+        except Exception as e:
+            self.disk_error = f"ошибка закрытия дорожки: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -428,11 +496,13 @@ class AudioRecorder:
         self._capture = []
         self._writer = None
         self._writer_stop = threading.Event()
+        self._stop_requested = threading.Event()
+        self._stopped_at = None
         self._lock = threading.Lock()
 
     # ---------- запуск ----------
     def start(self, meta=None):
-        if self.running:
+        if self.running or self._stopped_at is not None:
             raise RecorderError("запись уже идёт")
         self.folder.mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(self.folder).free
@@ -440,19 +510,39 @@ class AudioRecorder:
             raise RecorderError(f"мало места на диске: свободно {free // (1024 * 1024)} МБ")
         if self.backend is None:
             self.backend = AutoBackend()
-        self.stem = datetime.now().strftime("%Y%m%d_%H%M%S")
-        n = 1
-        while (self.folder / f"{self.stem}.wav").exists() or (self.folder / f"{self.stem}.json").exists():
-            self.stem = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{n}"
+        base = datetime.now().strftime("%Y%m%d_%H%M%S")
+        n = 0
+        while True:
+            self.stem = base if not n else f"{base}_{n}"
             n += 1
+            self._lease = ExclusiveUse(self.folder / (self.stem + ".wav"))
+            if self._lease.acquire():
+                if not any(self.folder.glob(self.stem + ".*")):
+                    break
+                self._lease.close()
+        try:
+            return self._start_tracks(meta)
+        except Exception:
+            self.request_stop()
+            self._writer_stop.set()
+            for track in self.tracks.values():
+                track.close()
+            self._close_backend()
+            self._lease.close()
+            raise
+
+    def _start_tracks(self, meta):
         self.t0 = self.clock()
-        self.tracks = {name: _Track(self.folder / f"{self.stem}.{name}.part.wav", self.rate) for name in SOURCES}
+        self.tracks = {}
+        for name in SOURCES:
+            self.tracks[name] = _Track(self.folder / f"{self.stem}.{name}.part.wav", self.rate)
         self.meta = dict(meta or {})
         self.meta.update({"started": datetime.now().isoformat(timespec="seconds"), "rate": self.rate,
                           "channels": {"left": "микрофон (вы)", "right": "звук компьютера (собеседники)"},
                           "status": "recording"})
         self._write_meta()
         self.running = True
+        self._stop_requested.clear()
         self._writer_stop.clear()
         self._writer = threading.Thread(target=self._write_loop, name="rec-writer", daemon=True)
         self._writer.start()
@@ -508,8 +598,16 @@ class AudioRecorder:
             except Exception:
                 token = None
         try:
-            self._capture_source(name)
+            # После потери гарнитуры заново запрашиваем устройства по умолчанию.
+            track = self.tracks[name]
+            for delay in (0, 0.4, 1.0):
+                if self._stop_requested.wait(delay):
+                    break
+                self._capture_source(name)
+                if not self.running or not track.started or not track.error:
+                    break
         finally:
+            self.tracks[name].ended = True
             leave = getattr(self.backend, "thread_exit", None)
             if leave is not None:
                 try:
@@ -534,13 +632,15 @@ class AudioRecorder:
                 if not self.running:
                     break
                 if block is not None and len(block):
+                    track.error = ""
                     if getattr(self, name + "_muted", False):
                         if name == "mic":
                             self._watch_muted_speech(block)
                         block = np.zeros_like(block)
                     self._queue.put((name, t, block))
         except Exception as e:
-            track.error = f"{SOURCE_LABELS[name]}: запись прервалась ({describe_error(e)})"
+            if self.running:
+                track.interruption = track.error = f"{SOURCE_LABELS[name]}: запись прервалась ({describe_error(e)})"
         finally:
             source.close()
 
@@ -553,7 +653,7 @@ class AudioRecorder:
             try:
                 self.write_block(name, t, block)
             except Exception as e:
-                self.tracks[name].error = f"ошибка записи на диск: {e}"
+                self.tracks[name].disk_error = f"ошибка записи на диск: {e}"
 
     def write_block(self, name, t, block):
         """Записать блок, при необходимости заполнив пропуск тишиной. t — время конца блока."""
@@ -578,46 +678,73 @@ class AudioRecorder:
         out = {}
         for name, tr in self.tracks.items():
             level = tr.level if tr.last_data and now - tr.last_data < 1.5 else 0.0
-            out[name] = {"level": level, "error": tr.error, "started": tr.started, "device": tr.device}
+            out[name] = {"level": level, "error": tr.disk_error or tr.error, "started": tr.started,
+                         "ended": tr.ended, "received": tr.last_data is not None, "device": tr.device,
+                         "disk_error": tr.disk_error}
         return out
 
     # ---------- остановка ----------
+    def request_stop(self):
+        """Сразу прекратить приём звука; сведение можно выполнить позже в другом потоке."""
+        if self.running:
+            self._stopped_at = self.clock()
+            self.running = False
+            self._stop_requested.set()
+
     def stop(self, cut_at=None):
         """Остановить и сохранить запись. cut_at — время, после которого звук не нужен.
 
         Возвращает словарь с путём к файлу, длительностью и ошибками.
         """
-        if not self.running:
+        self.request_stop()
+        if self._stopped_at is None:
             return None
-        t_stop = self.clock()
-        self.running = False
-        for th in self._capture:
-            th.join(timeout=2.0)
-        self._writer_stop.set()
+        t_stop, self._stopped_at = self._stopped_at, None
+        try:
+            return self._finish(t_stop, cut_at)
+        finally:
+            self._close_backend()
+            if self._writer is not None and self._writer.is_alive():
+                # Не закрывать файл и не отдавать его восстановлению из-под зависшего писателя.
+                threading.Thread(target=self._release_tracks, daemon=True).start()
+            else:
+                self._release_tracks()
+
+    def _release_tracks(self):
         if self._writer is not None:
-            self._writer.join(timeout=15.0)
-        end = t_stop if cut_at is None else max(self.t0, min(t_stop, cut_at))
-        target = max(0, int(round((end - self.t0) * self.rate)))
-        with self._lock:
-            for tr in self.tracks.values():
-                if tr.frames < target:
-                    tr.write_silence(target - tr.frames)
-                tr.close()
+            self._writer.join()
+        for tr in self.tracks.values():
+            tr.close()
+        self._lease.close()
+
+    def _close_backend(self):
         close = getattr(self.backend, "close", None)
         if close is not None:
             try:
                 close()
             except Exception:
                 pass
+
+    def _finish(self, t_stop, cut_at):
+        for th in self._capture:
+            th.join(timeout=2.0)
+        self._writer_stop.set()
+        if self._writer is not None:
+            self._writer.join(timeout=15.0)
+            if self._writer.is_alive():
+                raise RecorderError("Запись на диск не завершилась. Дорожки сохранены для восстановления.")
+        end = t_stop if cut_at is None else max(self.t0, min(t_stop, cut_at))
+        target = max(1, int(round((end - self.t0) * self.rate)))
+        with self._lock:
+            for tr in self.tracks.values():
+                if tr.frames < target:
+                    tr.write_silence(target - tr.frames)
+                tr.close()
         out = self.folder / f"{self.stem}.wav"
-        merge_tracks(self.tracks["mic"].path, self.tracks["system"].path, out, target, self.rate)
-        for tr in self.tracks.values():
-            try:
-                tr.path.unlink()
-            except OSError:
-                pass
-        errors = [tr.error for tr in self.tracks.values() if tr.error]
-        no_audio_sources = all(tr.error and not tr.started for tr in self.tracks.values())
+        if any(tr.disk_error for tr in self.tracks.values()):
+            raise RecorderError("Ошибка записи на диск. Исходные дорожки сохранены.")
+        errors = [tr.error or tr.interruption for tr in self.tracks.values() if tr.error or tr.interruption]
+        no_audio_sources = all(tr.last_data is None for tr in self.tracks.values())
         self.meta.update({
             "ended": datetime.now().isoformat(timespec="seconds"),
             "duration_sec": round(target / self.rate, 1),
@@ -626,14 +753,16 @@ class AudioRecorder:
             "devices": {name: tr.device for name, tr in self.tracks.items()},
             "errors": errors,
             "no_audio_sources": no_audio_sources,
-            "status": "failed" if no_audio_sources else "saved",
+            "status": "failed" if no_audio_sources else ("partial" if errors else "saved"),
         })
         for name in ("mic", "system"):
             since = self._muted_since[name]
             muted = self.muted_sec[name] + (max(0.0, t_stop - since) if since else 0.0)
             if muted > 0:
                 self.meta[name + "_muted_sec"] = round(muted, 1)
-        self._write_meta()
+        merge_tracks(self.tracks["mic"].path, self.tracks["system"].path, out, target, self.rate,
+                     before_publish=self._write_meta)
+        _remove_tracks(tr.path for tr in self.tracks.values())
         return {"path": out, "duration": target / self.rate, "errors": errors,
                 "no_audio_sources": no_audio_sources, "trimmed": max(0.0, t_stop - end)}
 
@@ -657,43 +786,63 @@ class AudioRecorder:
 # ---------------------------------------------------------------------------
 # Сведение и восстановление
 # ---------------------------------------------------------------------------
-def _read_mono(path):
-    try:
-        return wave.open(str(path), "rb")
-    except (OSError, EOFError, wave.Error):
-        return None
+def _remove_tracks(paths):
+    for path in paths:
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
-def merge_tracks(mic_path, system_path, out_path, frames=None, rate=RATE):
+def merge_tracks(mic_path, system_path, out_path, frames=None, rate=RATE, before_publish=None):
     """Свести два моно-файла в стерео (L — микрофон, R — системный звук) кусками по 10 с."""
-    readers = [_read_mono(mic_path), _read_mono(system_path)]
-    if frames is None:
-        frames = max((r.getnframes() for r in readers if r), default=0)
+    readers = []
     tmp = Path(str(out_path) + ".tmp")
-    w = wave.open(str(tmp), "wb")
-    w.setnchannels(2)
-    w.setsampwidth(2)
-    w.setframerate(rate)
-    chunk = rate * 10
-    done = 0
     try:
-        while done < frames:
-            n = min(chunk, frames - done)
-            chans = []
-            for r in readers:
-                data = np.frombuffer(r.readframes(n), dtype="<i2") if r else np.zeros(0, dtype="<i2")
-                if len(data) < n:
-                    data = np.concatenate([data, np.zeros(n - len(data), dtype="<i2")])
-                chans.append(data)
-            w.writeframes(np.column_stack(chans).astype("<i2").tobytes())
-            done += n
+        for path in (mic_path, system_path):
+            try:
+                r = wave.open(str(path), "rb")
+            except FileNotFoundError:
+                if frames is not None:
+                    raise
+                readers.append(None)  # после сбоя могла сохраниться только одна дорожка
+                continue
+            readers.append(r)
+            if (r.getnchannels(), r.getsampwidth(), r.getframerate()) != (1, 2, rate):
+                raise RecorderError("Неверный формат дорожки")
+            if frames is None and Path(path).stat().st_size != 44 + r.getnframes() * 2:
+                raise RecorderError("Размер сохранённой дорожки не совпадает с заголовком")
+        if frames is None:
+            frames = max((r.getnframes() for r in readers if r), default=0)
+        if not frames:
+            raise RecorderError("В дорожках нет звука для восстановления")
+        with wave.open(str(tmp), "wb") as w:
+            w.setparams((2, 2, rate, 0, "NONE", "not compressed"))
+            chunk = rate * 10
+            for done in range(0, frames, chunk):
+                n = min(chunk, frames - done)
+                data = np.zeros((n, 2), dtype="<i2")
+                for channel, r in enumerate(readers):
+                    if r is None:
+                        continue
+                    expected = min(n, max(0, r.getnframes() - done))
+                    block = r.readframes(expected)
+                    if len(block) != expected * 2:
+                        raise RecorderError("Дорожка прочитана не полностью")
+                    data[:expected, channel] = np.frombuffer(block, dtype="<i2")
+                w.writeframes(data.tobytes())
+        with wave.open(str(tmp), "rb") as check:
+            if check.getnframes() != frames or tmp.stat().st_size != 44 + frames * 4:
+                raise RecorderError("Не удалось проверить сведённую запись")
+        if before_publish is not None:
+            before_publish()
+        os.replace(tmp, out_path)
+        return frames
     finally:
-        w.close()
         for r in readers:
             if r:
                 r.close()
-    os.replace(tmp, out_path)
-    return frames
+        tmp.unlink(missing_ok=True)
 
 
 def recover_unfinished(folder, rate=RATE):
@@ -701,32 +850,41 @@ def recover_unfinished(folder, rate=RATE):
     folder = Path(folder)
     if not folder.exists():
         return []
-    stems = sorted({p.name.split(".")[0] for p in folder.glob("*.part.wav")})
+    stems = sorted({p.name[:-len(suffix)] for suffix in (".mic.part.wav", ".system.part.wav")
+                    for p in folder.glob("*" + suffix)})
     recovered = []
     for stem in stems:
         out = folder / f"{stem}.wav"
         mic = folder / f"{stem}.mic.part.wav"
         system = folder / f"{stem}.system.part.wav"
-        if out.exists():
+        lease = ExclusiveUse(out)
+        if not lease.acquire():
             continue
         try:
-            frames = merge_tracks(mic, system, out, None, rate)
-        except Exception:
-            continue
-        for p in (mic, system):
+            if out.exists():
+                continue
+            meta_path = out.with_suffix(".json")
             try:
-                p.unlink()
-            except OSError:
-                pass
-        meta_path = folder / f"{stem}.json"
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-        meta.update({"status": "recovered", "file": out.name, "duration_sec": round(frames / rate, 1),
-                     "note": "Запись восстановлена после неожиданного закрытия программы"})
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        recovered.append(out)
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                meta = {}
+            if not isinstance(meta, dict):
+                continue
+            def save_meta():
+                with wave.open(str(out) + ".tmp", "rb") as result:
+                    duration = result.getnframes() / rate
+                meta.update(status="recovered", file=out.name, duration_sec=round(duration, 1),
+                            note="Запись восстановлена после неожиданного закрытия программы")
+                tmp = meta_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, meta_path)
+            merge_tracks(mic, system, out, rate=rate, before_publish=save_meta)
+            _remove_tracks((mic, system))
+            recovered.append(out)
+        except (OSError, ValueError, EOFError, wave.Error, RecorderError):
+            continue
+        finally:
+            lease.close()
     return recovered
 
 
@@ -744,11 +902,7 @@ def list_recordings(folder):
         if stem not in have:
             wavs.append(folder / (stem + ".wav"))
     for wav in wavs:
-        meta = {}
-        try:
-            meta = json.loads(wav.with_suffix(".json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
+        meta = privacy.read_meta(wav)
         if not wav.exists():
             items.append({"path": wav, "size": 0, "duration_sec": meta.get("duration_sec", 0), **meta,
                           "audio_deleted": True})

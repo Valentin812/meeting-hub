@@ -15,8 +15,6 @@ import wave
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-
 RATE = 16000
 AUDIO_EXT = (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma", ".amr", ".aiff")
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".flv", ".m4v", ".ts", ".3gp", ".mpg", ".mpeg")
@@ -160,13 +158,21 @@ def import_file(src, folder, title="", description="", progress=None, should_sto
     return wav
 
 
-def write_meta(wav, fields):
-    """Дописать поля в JSON рядом с записью (название, описание…). Остальное сохраняется."""
+def _read_meta(wav):
     path = Path(wav).with_suffix(".json")
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         meta = {}
+    if not isinstance(meta, dict):
+        raise ValueError("Повреждено описание встречи")
+    return meta
+
+
+def write_meta(wav, fields):
+    """Дописать поля в JSON рядом с записью (название, описание…). Остальное сохраняется."""
+    path = Path(wav).with_suffix(".json")
+    meta = _read_meta(wav)
     meta.update(fields)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -187,11 +193,7 @@ def auto_name(wav, result):
     desc = (result or {}).get("description") or ""
     if not title and not desc:
         return False
-    path = Path(wav).with_suffix(".json")
-    try:
-        meta = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
+    meta = _read_meta(wav)
     fields = {}
     if title and not meta.get("title_by_user") and meta.get("title_source") != "calendar":
         import titles

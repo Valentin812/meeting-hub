@@ -237,9 +237,11 @@ class MeetingDetector:
 
     # ---------- шаблоны ----------
     def set_patterns(self, patterns, ignore_patterns=()):
+        patterns = list(patterns)
+        learned = {normalize(p.get("pattern")): str(p.get("added") or "") for p in patterns}
         merged = []
         seen = set()
-        for item in list(DEFAULT_PATTERNS) + list(patterns):
+        for item in list(DEFAULT_PATTERNS) + patterns:
             norm = normalize(item.get("pattern", ""))
             if len(norm.strip()) < 3 or norm in seen:
                 continue
@@ -247,31 +249,41 @@ class MeetingDetector:
             merged.append({"pattern": norm, "label": item.get("label") or item.get("pattern", "").strip(),
                            "strict": bool(item.get("strict", True)), "start": bool(item.get("start", False))})
         self.patterns = merged
-        self.ignore = []
-        for item in list(DEFAULT_IGNORE_PATTERNS) + list(ignore_patterns):
+        self.user_ignore = []
+        for item in ignore_patterns:
             if isinstance(item, dict):
-                pat, exact = normalize(item.get("pattern", "")), bool(item.get("exact", False))
+                pat = normalize(item.get("pattern", ""))
+                exact = item.get("source") == "window" or bool(item.get("exact", False))
+                if pat in learned and learned[pat] > str(item.get("added") or ""):
+                    continue
             else:
                 pat, exact = normalize(item), False
             if len(pat.strip()) >= 2:
-                self.ignore.append((pat, exact))
+                self.user_ignore.append((pat, exact))
+        self.ignore = self.user_ignore + [
+            (normalize(p["pattern"]), p.get("exact", False)) if isinstance(p, dict) else (normalize(p), False)
+            for p in DEFAULT_IGNORE_PATTERNS]
 
-    def _ignored(self, title):
+    def _ignored(self, title, *, user_only=False):
         low = normalize(title)
         if not low:
             return False
         base = normalize(strip_browser_suffix(title))
         return any(low == pat or base == pat if exact else pat in low
-                   for pat, exact in self.ignore)
+                   for pat, exact in (self.user_ignore if user_only else self.ignore))
 
     def match_title(self, title):
         low = normalize(title)
-        if not low or self._ignored(title):
+        if not low or self._ignored(title, user_only=True):
             return None
         # Самый длинный (самый конкретный) подходящий шаблон: выученный «… | mrm meet» важнее общего «meet - ».
         found = [item for item in self.patterns
                  if (low.lstrip().startswith(item["pattern"]) if item.get("start") else item["pattern"] in low)]
-        return max(found, key=lambda item: len(item["pattern"]), default=None)
+        best = max(found, key=lambda item: len(item["pattern"]), default=None)
+        # Название темы в настоящей комнате может содержать, например, слово ChatGPT.
+        if best and not (best["strict"] and (best["start"] or "|" in best["pattern"])) and self._ignored(title):
+            return None
+        return best
 
     # ---------- сигналы ----------
     def evaluate(self, obs):
@@ -325,14 +337,29 @@ class MeetingDetector:
         return ""
 
     def _is_active(self, hits, mic):
+        self.active_reason = ""
         if mic is None:
+            self.active_reason = "Windows не сообщает состояние микрофона"
             return True       # не знаем состояние микрофона — встречу не завершаем
-        if hits:
+        cand = self.candidate
+        app = cand.app if cand else ""
+        for title, proc, item in hits:
+            if app and proc != app:
+                continue
+            base = normalize(strip_browser_suffix(title))
+            if (base in ("google meet", "microsoft teams", "zoom", "webex")
+                    or re.match(r"^(чат|чаты|chat|chats)\s*[-|].*microsoft teams", base)):
+                continue
+            if cand and cand.kind in ("window+mic", "window_only") and cand.label != item["label"]:
+                continue
+            self.active_reason = f"Окно: {item['label']} ({proc})"
             return True
-        app = self.candidate.app if self.candidate else ""
-        if app:
-            return any(app_matches(app, m) for m in mic)
-        return any(m in BROWSERS or any(app_matches(p, m) for p in MEETING_APPS) for m in mic)
+        for m in mic:
+            if (app and app_matches(app, m)) or (not app and (
+                    m in BROWSERS or any(app_matches(p, m) for p in MEETING_APPS))):
+                self.active_reason = f"Микрофон: {app or m}"
+                return True
+        return False
 
     # ---------- переходы ----------
     def _go(self, new, event, reason, initiator="auto", cand=None):
@@ -343,6 +370,7 @@ class MeetingDetector:
                      kind=(cand.kind if cand else ""))
         self.state = new
         if new in (IDLE,):
+            self.active_reason = ""
             self.countdown_until = self.ask_until = self.ending_until = None
             self.inactive_since = None
             self.candidate = None

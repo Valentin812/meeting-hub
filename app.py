@@ -3,8 +3,7 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-from datetime import datetime
-import os, sys, queue, json, csv, urllib.request, urllib.error, threading, re, time, subprocess, math
+import os, sys, queue, json, urllib.request, urllib.error, threading, time, subprocess
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "qwen2.5:3b"
@@ -38,6 +37,7 @@ import recorder as rec_mod
 import transcriber as tr_mod
 import report as report_mod
 import daily
+import importer
 import ai_setup
 import updater
 import privacy
@@ -54,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.17"
+APP_VERSION = "7.45.19"
 
 import support
 from support import app_dir, data_dir
@@ -136,13 +136,14 @@ class MeetingPrompt(tk.Toplevel):
         combo.pack(fill="x")
         ttk.Label(learn, text="Шаблон заголовка (без кода комнаты):").pack(anchor="w", pady=(6, 0))
         ttk.Entry(learn, textvariable=self.pattern, width=54).pack(fill="x")
-        ttk.Checkbutton(learn, text="Больше не спрашивать про это окно (при ответе «Нет»)",
+        ttk.Checkbutton(learn, text="При ответе «Нет» запомнить только выбранное окно",
                         variable=self.forget).pack(anchor="w", pady=(6, 0))
 
         def pick(_event=None):
             self.pattern.set(suggest_pattern(combo.get()))
             self.remember.set(True)
         combo.bind("<<ComboboxSelected>>", pick)
+        self.learning_window = combo
         if titles:
             combo.current(0)
             if cand is not None and cand.kind == "window_only":
@@ -158,10 +159,11 @@ class MeetingPrompt(tk.Toplevel):
         self.app.user_action("answer_ask", True)
 
     def answer_no(self):
-        if self.forget.get() and self.pattern.get().strip():
+        title = self.learning_window.get().strip()
+        if self.forget.get() and title:
             cand = self.app.detector.candidate
-            self.app.add_pattern(self.pattern.get(), "", "ignore",
-                                 example=cand.title if cand else "")
+            self.app.add_pattern(title, "", "ignore", source="window",
+                                  example=cand.title if cand else "")
         self.app.user_action("answer_ask", False)
 
     def set_text(self, head, body):
@@ -371,6 +373,12 @@ class App(MainWindow):
         self.rec_errors_seen = set()
         self._saving_threads = []
         self._ui_calls = queue.Queue()   # результаты фоновых потоков выполняются в потоке интерфейса
+        self._ui_job = None
+        self._closing = False
+        self._dictation_sessions = {}
+        self._dictation_pending = []
+        self._dictation_busy = False
+        self._last_dictation = ""
         self.tray = None                 # значок в трее создаётся в конце __init__
         self.update_found = None
         self._update_toast = None
@@ -406,11 +414,10 @@ class App(MainWindow):
         self._deferred_toasts = []
         self.apps_backup = here / "muted_apps_backup.json"
         self.app_muter = None
-        if winsounds.supported():
-            self.restore_win_sounds("После прошлого запуска звуки были отключены — возвращаю")
-            threading.Thread(target=lambda: appmute.restore_backup(self.apps_backup, self.log), daemon=True).start()
-        if dnd.supported():
-            self._restore_dnd("После прошлого запуска уведомления были отключены — возвращаю")
+        self._stopping_muters = []
+        self._restore_worker = None
+        if winsounds.supported() or dnd.supported():
+            self._retry_sound_restore()
         self.root.after(5000, self.backfill_titles)
         self.root.after(8000, self.demote_unsure_voices)
         self.root.after(20 * 1000, self.catch_up_transcription)
@@ -418,13 +425,14 @@ class App(MainWindow):
         self.root.after(20 * 1000, self._update_timer)
         self.root.after(60 * 1000, lambda: updater.mark_code_good(self.data_dir))   # новый код продержался минуту
         self._tick_job = self.root.after(800, self.tick)
+        self._ui_job = self.root.after(40, self._pump_ui)
         threading.Thread(target=self._recover_recordings, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Цикл обнаружения
     # ------------------------------------------------------------------
     def drain_ui_calls(self):
-        while True:
+        while not getattr(self, "_closing", False):
             try:
                 fn, args = self._ui_calls.get_nowait()
             except queue.Empty:
@@ -434,62 +442,79 @@ class App(MainWindow):
             except Exception:
                 self.log.exception("Ошибка обработки фонового результата")
 
+    def _pump_ui(self):
+        # Горячие клавиши и распознанный текст не должны ждать секундного опроса встреч.
+        self._ui_job = None
+        self.drain_ui_calls()
+        if not self._closing:
+            self._ui_job = self.root.after(40, self._pump_ui)
+            for state in self._dictation_sessions.values():
+                if not state["blocked"] and state["writer"].moved():
+                    state["blocked"] = True
+
     def tick(self):
         self._tick_job = None
-        self.drain_ui_calls()
         try:
             obs = win_signals.observe()
             self.last_obs = obs
-            if self.auto_detect.get():
+            # Выключение поиска новых встреч не отменяет контроль конца уже начавшейся.
+            if self.auto_detect.get() or self.detector.in_meeting:
                 for decision in self.detector.update(obs):
                     self.apply_decision(decision)
         except Exception:
             self.log.exception("Ошибка цикла обнаружения")
             self.last_event_text = "Ошибка цикла обнаружения — подробности в meeting_hub.log"
-        finally:
+        try:
             self.check_muted_speech()
             tq = getattr(self, "tq", None)
             if tq is not None:
-                tq.set_paused(self.detector.blocks_analysis)
+                tq.set_paused(self._pause_transcription())
                 if (tq.busy() or self.analysis_running) and time.time() - getattr(self, "_tr_refresh", 0) > 2:
                     self._tr_refresh = time.time()
                     self.refresh_records()
             self.refresh_status()
             self.refresh_prompt()
+        except Exception:
+            self.log.exception("Ошибка обновления состояния записи")
+        finally:
             if self.root.winfo_exists():
                 self._tick_job = self.root.after(TICK_MS, self.tick)
 
     def apply_decision(self, decision):
-        entry = self.store.log(decision.as_dict())
+        self.last_event_text = f"{decision.time[-8:]} · {decision.event}: {decision.reason}"
+        if decision.new == IDLE and decision.prev in (IN_MEETING, ENDING):
+            try:
+                if self.recorder is not None and self.rec_by_meeting:
+                    cut_at = None
+                    if decision.prev == ENDING and self.detector.last_active_at:
+                        cut_at = self.detector.last_active_at + 2.0   # убрать тишину после ухода
+                    self.stop_recording("Встреча завершена", decision.initiator, cut_at=cut_at)
+                else:
+                    # Начатая до встречи ручная запись остаётся под управлением пользователя.
+                    self.sounds_forced_on = True
+                    self._return_sounds("Встреча закончилась")
+            finally:
+                self._apply_quiet_mode()
+                self.root.after(500, self.resume_after_meeting)
+        else:
+            self._apply_quiet_mode()
+        self._save_journal_entry(decision.as_dict())
         self.log.info("%s -> %s | %s | %s | %s %s", decision.prev, decision.new, decision.initiator,
                       decision.reason, decision.app, decision.title)
-        self.last_event_text = f"{decision.time[-8:]} · {decision.event}: {decision.reason}"
-        self._insert_journal_row(entry, select=True)
         if decision.new in (COUNTDOWN, IN_MEETING, ENDING) and self.auto_pause.get() and self.analysis_running:
             self.analysis_cancel.set()
-        if decision.new == IN_MEETING and decision.prev not in (IN_MEETING, ENDING):
-            if self.recorder is not None:
-                self.rec_by_meeting = True
-            elif self.record_meetings.get():
+        if decision.new == IN_MEETING and decision.prev not in (IN_MEETING, ENDING) and self.recorder is None:
+            if self.record_meetings.get():
                 self.start_recording("Запись встречи", decision.initiator, by_meeting=True)
             else:                                   # раньше молчали — теперь видно, почему записи нет
                 self._journal_note("Запись не начата", "Автоматическая запись встреч выключена "
                                    "(Настройки → Основные → «Делать всё автоматически»)", "auto")
-                self.toast("Встреча началась, но автоматическая запись выключена.", seconds=20,
-                           action=("Записать", lambda: self.recorder is None and self.start_recording(
-                               "Пользователь начал запись", "user", by_meeting=True)))
-        if decision.new == IDLE and decision.prev in (IN_MEETING, ENDING):
-            if self.recorder is not None and self.rec_by_meeting:
-                cut_at = None
-                if decision.prev == ENDING and self.detector.last_active_at:
-                    cut_at = self.detector.last_active_at + 2.0   # тишину после ухода со встречи не храним
-                self.stop_recording("Встреча завершена", decision.initiator, cut_at=cut_at)
-            elif self.recorder is not None:
-                # Ручная запись продолжается, но встреча кончилась — звук программ возвращаем.
-                self.restore_win_sounds("Встреча закончилась")
-                self.stop_app_mute()
-            self.root.after(500, self.resume_after_meeting)
-        self._apply_quiet_mode()
+                if not self._quiet_enabled():
+                    candidate = self.detector.candidate
+                    self.toast("Встреча началась, но автоматическая запись выключена.", seconds=20,
+                               action=("Записать", lambda: self.detector.candidate is candidate
+                                       and self.detector.in_meeting and self.recorder is None
+                                       and self.start_recording("Пользователь начал запись", "user", by_meeting=True)))
         self.refresh_status()
         self.refresh_prompt()
 
@@ -599,7 +624,7 @@ class App(MainWindow):
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     return
-                if meta.get("title_by_user"):
+                if not isinstance(meta, dict) or meta.get("title_by_user"):
                     return
                 fields = dict(event)
                 fields.update(title_auto=True, title_source="calendar")
@@ -611,6 +636,9 @@ class App(MainWindow):
                     self.refresh_status()
                 elif Path(wav).exists():
                     importer.write_meta(wav, fields)
+                    self.refresh_records()
+                elif any(t.is_alive() for t in self._saving_threads):
+                    self.root.after(500, apply_title)  # сведение ещё не опубликовало WAV
 
             self._ui_calls.put((apply_title, ()))
 
@@ -619,14 +647,20 @@ class App(MainWindow):
     # ------------------------------------------------------------------
     # Расшифровка записей
     # ------------------------------------------------------------------
-    def make_asr_engine(self):
+    def make_asr_engine(self, *, dictating=False):
         """Движок распознавания по настройкам: GigaAM с запасным Whisper или только Whisper."""
         folder = self.data_dir / "models"
-        local = tr_mod.LocalWhisper(folder, size=self.settings.get("whisper_model", tr_mod.DEFAULT_MODEL))
-        if self.settings.get("asr_engine", "gigaam") == "gigaam":
+        local = tr_mod.LocalWhisper(folder, size=self.settings.get("whisper_model", tr_mod.DEFAULT_MODEL),
+                                    dictating=dictating)
+        if self.settings.get("asr_engine", "gigaam") == "gigaam" and self.settings.get("language", "ru") == "ru":
             import gigaam
-            local = gigaam.GigaAMWithFallback(gigaam.GigaAM(folder), local, notify=self._gigaam_fallback)
+            primary = gigaam.GigaAM(folder, dictating=dictating)
+            local = gigaam.GigaAMWithFallback(primary, local, notify=self._gigaam_fallback)
         return local
+
+    def _asr_language(self):
+        language = self.settings.get("language", "ru")
+        return None if language == "auto" else language
 
     # ------------------------------------------------------------------
     # Голосовой ввод: сочетание клавиш → говорите → сочетание ещё раз → текст там, где курсор
@@ -637,6 +671,8 @@ class App(MainWindow):
             old.stop()
             self.hotkey = None
         if not dictation.supported() or not self.settings.get("dictation_enabled", True):
+            self._finish_dictation()
+            self.dictation_status = "выключен"
             return
         combo = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
         put = self._ui_calls.put
@@ -666,21 +702,26 @@ class App(MainWindow):
 
     def _warm_dictation_engine(self):
         """Загрузить модель распознавания в фоне при старте: иначе первая диктовка платит загрузку."""
-        if getattr(self, "_dictation_warming", False):
-            return
+        key = (self.settings.get("asr_engine", "gigaam"), self.settings.get("whisper_model", tr_mod.DEFAULT_MODEL),
+               self._asr_language())
+        if getattr(self, "_dictation_key", None) != key:
+            self._dictation_key = key
+            self._dictation_engine = None
         engine = getattr(self, "_dictation_engine", None)
         if engine is None:
             try:
-                engine = self._dictation_engine = self.make_asr_engine()
+                engine = self._dictation_engine = self.make_asr_engine(dictating=True)
             except Exception as e:
                 self.log.warning("Голосовой ввод: движок не создался: %s", e)
                 return
+        if getattr(self, "_dictation_warming", None) is engine:
+            return
         try:
             if engine.model is not None or not engine.model_present():
                 return                   # не качаем модель молча при старте — только если она уже на месте
         except Exception:
             return
-        self._dictation_warming = True
+        self._dictation_warming = engine
         self._dictation_load_lock()          # блокировку создаём здесь, в главном потоке, — без гонок
 
         def warm():
@@ -690,75 +731,94 @@ class App(MainWindow):
             except Exception as e:
                 self.log.warning("Голосовой ввод: прогрев модели не удался: %s", e)
             finally:
-                self._dictation_warming = False
+                if self._dictation_warming is engine:
+                    self._dictation_warming = None
         threading.Thread(target=warm, name="dictation-warm", daemon=True).start()
 
     def toggle_dictation(self):
-        self.log.info("Голосовой ввод: нажато сочетание")
         cap = getattr(self, "dictation_cap", None)
         try:
             if cap is None:
-                self._journal_note("Голосовой ввод: нажато сочетание", "запись с микрофона", "user")
                 self._start_dictation()
             else:
-                self._journal_note("Голосовой ввод: нажато сочетание", "распознаю и вставляю", "user")
                 self._finish_dictation()
         except Exception as e:
             self.log.exception("Голосовой ввод")
+            if getattr(self, "dictation_cap", None) is not None:
+                self.dictation_cap.request_stop()
             self.dictation_cap = None
             self._journal_note("Голосовой ввод: ошибка", f"{type(e).__name__}: {e}", "auto")
             self.toast(f"Голосовой ввод: ошибка — {e}", seconds=10)
 
     def _start_dictation(self):
-        try:
-            backend = rec_mod.AutoBackend()
-        except Exception as e:
-            self.toast(f"Голосовой ввод: микрофон недоступен ({e})", seconds=8)
-            return
+        my_cap = self.dictation_cap = dictation.MicCapture().start()
+        writer = dictation.InputTarget()
         self._warm_dictation_engine()
-        if not hasattr(self, "_dictation_busy"):
-            self._dictation_busy, self._dictation_pending = False, None
-        try:                                     # снимок буфера на старте: вернём его один раз, в конце сессии
-            clip = self.root.clipboard_get()
-        except Exception:
-            clip = None
-        self._dictation_clipboard = clip
-        self.dictation_hwnd = dictation.foreground_window()
-        # Состояние сессии своё: старая сессия может ещё вставлять хвост, когда новая уже началась.
+        if self._dictation_engine is None:
+            raise dictation.DictationError("не удалось запустить распознавание")
         sid = getattr(self, "_dictation_sid", 0) + 1
         self._dictation_sid = sid
-        sessions = getattr(self, "_dictation_sessions", None)
-        if sessions is None:
-            sessions = self._dictation_sessions = {}
-        state = sessions[sid] = {"inserted": "", "offset": 0, "hwnd": self.dictation_hwnd,
-                                 "clip": clip, "last_live": 0.0, "pasted": False, "live_from": 0, "stable": ""}
-        my_cap = self.dictation_cap = dictation.MicCapture(backend).start()
-        # Одно маленькое уведомление — без кнопки и без дубля в значке у часов:
-        # оно само закроется в _finish_dictation, когда сочетание нажмут ещё раз.
-        self.dictation_toast = self.toast("🎙 Говорите…", seconds=dictation.MAX_SEC + 5, compact=True)
+        previous = self._dictation_sessions.get(sid - 1)
+        if (previous and not previous["blocked"] and previous["writer"].matches(writer.focus)
+                and previous["writer"].selection == writer.selection):
+            # Предыдущая фраза ещё в очереди. Её вставка сдвинет каретку в том же поле.
+            writer = previous["writer"]
+        state = self._dictation_sessions[sid] = {
+            "writer": writer, "inserted": "", "completed": "", "phrase": dictation.Phrase(), "blocked": False,
+            "last_live": time.monotonic() - dictation.LIVE_INTERVAL + 0.45,
+            "auto": bool(self.settings.get("dictation_auto_phrases", True)),
+            "language": self._asr_language(), "engine": self._dictation_engine,
+            "mode": self.settings.get("dictation_mode", dictation.DEFAULT_MODE),
+        }
+        if getattr(self, "tq", None) is not None:
+            self.tq.set_paused(True)
+        self._close_dictation_toast()
+
+        def show_when_ready():
+            # Не приглашать говорить до открытия устройства: начало фразы не запишется.
+            if self.dictation_cap is not my_cap or my_cap.error:
+                return
+            if my_cap.ready.is_set():
+                self.dictation_toast = self.toast("🎙 Говорите…", seconds=dictation.MAX_SEC + 5, compact=True)
+            else:
+                self.root.after(30, show_when_ready)
+        show_when_ready()
 
         def watch():
             cap = getattr(self, "dictation_cap", None)
             if cap is not my_cap:                         # сессия закончилась или уже другая
                 return
-            if cap.full:                                  # слишком долго — заканчиваем сами
+            if cap.full:                                  # лимит или ошибка микрофона
                 self._finish_dictation()
                 return
-            if self.settings.get("dictation_auto_phrases", True) and not getattr(self, "_dictation_busy", False):
-                if cap.pause_hit():                       # пауза — фраза целиком, запись продолжается
-                    self._dictation_process(cap.take(), sid, "pause")
-                elif cap.has_speech and time.time() - state["last_live"] >= 1.0:
-                    # По ходу речи: снимок в фон, стабильные сегменты допишутся в поле сейчас.
-                    state["last_live"] = time.time()
+            if state["auto"]:
+                # Отделить паузу вовремя, даже если предыдущий снимок ещё распознаётся.
+                phrase = cap.take_paused()
+                now = time.monotonic()
+                if phrase is not None:
+                    self._dictation_process(phrase, sid, "pause")
+                    state["last_live"] = now
+                elif not self._dictation_busy and cap.has_speech and now - state["last_live"] >= dictation.LIVE_INTERVAL:
+                    state["last_live"] = now
                     self._dictation_process(cap.peek(), sid, "live")
-            self.root.after(500, watch)
-        self.root.after(500, watch)
+            self.root.after(100, watch)
+        self.root.after(100, watch)
 
     def _finish_dictation(self):
         cap, self.dictation_cap = getattr(self, "dictation_cap", None), None
         if cap is None:
             return
-        hwnd = getattr(self, "dictation_hwnd", None)
+        cap.request_stop()
+        if self.dictation_toast is not None:
+            try:
+                # Не создавать второе окно. Видно, что микрофон уже выключен,
+                # но с переходом в другое поле стоит подождать.
+                self.dictation_toast.label.config(text="Дописываю…")
+            except tk.TclError:
+                pass
+        self._dictation_process(cap, self._dictation_sid, "final")
+
+    def _close_dictation_toast(self):
         t = getattr(self, "dictation_toast", None)
         self.dictation_toast = None
         if t is not None:
@@ -766,129 +826,103 @@ class App(MainWindow):
                 t.destroy()
             except tk.TclError:
                 pass
-        try:
-            samples, pre_err = cap.stop(), ""
-        except Exception as e:                            # микрофон умер сразу — покажем ошибку, а не молча
-            samples, pre_err = [], str(e)
-        # Фраза ещё распознаётся — хвост встанет в очередь за ней, порядок текста не нарушится.
-        sid = getattr(self, "_dictation_sid", None)
-        if getattr(self, "_dictation_busy", False):
-            self._dictation_pending = (samples, sid, pre_err)
-        else:
-            self._dictation_process(samples, sid, "final", pre_err)
 
-    def _dictation_process(self, samples, sid, kind, pre_err=""):
-        """Распознать кусок и вставить. Один кусок за раз: следующий ждёт, пока этот вставится.
-        kind: live — стабильные сегменты по ходу речи; pause — фраза целиком после паузы;
-        final — хвост при завершении. В пофразовом режиме ИИ пропускаем ради скорости."""
+    def _dictation_process(self, source, sid, kind):
+        """Один активный снимок, все завершения — по порядку, без замены предыдущего."""
+        if self._dictation_busy:
+            self._dictation_pending.append((source, sid, kind))
+            return
         self._dictation_busy = True
         state = self._dictation_sessions[sid]
-        hwnd, final = state["hwnd"], kind == "final"
-        auto = bool(self.settings.get("dictation_auto_phrases", True))
-        language = None if self.settings.get("language", "ru") == "auto" else self.settings.get("language", "ru")
+        final = kind == "final"
+        phrase = state["phrase"]
+        stable_only = state["writer"].selection is None
 
         def work():
-            target, err, advance, new_stable = "", pre_err, None, None
-            if not err:
-                try:
-                    engine = getattr(self, "_dictation_engine", None)
-                    if engine is None:
-                        engine = self._dictation_engine = self.make_asr_engine()
-                    # Живой снимок не перераспознаём целиком: только хвост от конца последнего
-                    # законченного сегмента — иначе на длинной фразе распознавание отстаёт всё сильнее.
-                    start = state.get("live_from", 0) if kind == "live" else 0
-                    piece = samples[start:] if start else samples
-                    with self._dictation_load_lock():
-                        segments = (engine.transcribe(piece, language=language or "ru")
-                                    if len(piece) >= dictation.MIN_SEC * dictation.RATE else [])
-                    segments = [s for s in segments if (s.get("text") or "").strip()]
-                    if kind == "live":
-                        # Текущий сегмент ещё растёт: печатаем его без последних двух слов (хвост нестабилен).
-                        # Растёт только кусок после live_from; уже напечатанный хвост этого сегмента
-                        # заменяется через plan_update в done(), а не дописывается заново.
-                        stable0 = state.get("stable", "")
-                        target = dictation.join_live(stable0, dictation.live_target(segments))
-                        advance = dictation.next_live_from(start, segments)
-                        new_stable = (dictation.join_live(stable0, dictation.clean_text(segments[:-1]))
-                                      if len(segments) > 1 else stable0)
-                    else:
-                        target = dictation.clean_text(segments)
-                        if kind == "final" and not auto:
-                            # Старый режим без пофразовой вставки: текст целиком идёт в ИИ, как раньше.
-                            mode = self.settings.get("dictation_mode", dictation.DEFAULT_MODE)
-                            if target and mode in dictation.PROMPTS:
-                                self._ui_calls.put((lambda: self.toast("✍ Привожу текст в порядок…", seconds=6), ()))
-                                try:
-                                    answer = self.llm_router().stream(dictation.ai_messages(mode, target),
-                                                                      lambda _t: None, meeting="голосовой ввод")
-                                    target = dictation.accept_ai(target, answer, mode)
-                                except Exception as e:     # ИИ недоступен — вставляем как распознано
-                                    self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
-                        if (kind == "final" and not target
-                                and len(samples) >= dictation.MIN_SEC * dictation.RATE
-                                and float(abs(samples).max()) < 0.003):
-                            err = "микрофон ничего не услышал"
-                except Exception as e:
-                    self.log.exception("Голосовой ввод")
-                    err = str(e)
-
-            def done():
-                self._dictation_busy = False
-                if err:
-                    self._journal_note("Голосовой ввод: ошибка", err, "auto")
-                    if final:
-                        self.toast("Голосовой ввод: " + err, seconds=8)
-                elif target:
-                    committed = state["inserted"][state["offset"]:]
-                    backs, ins = dictation.plan_update(committed, target)
-                    paste_text = ins
-                    if kind == "pause":
-                        tail = state["inserted"][:len(state["inserted"]) - backs] + ins
-                        if tail and not tail.endswith(" "):
-                            paste_text = ins + " "         # разделитель перед следующей фразой
-                    try:
-                        if backs:
-                            dictation.backspace(self.root, backs, hwnd)
-                            state["inserted"] = state["inserted"][:len(state["inserted"]) - backs]
-                        if paste_text:
-                            dictation.paste(self.root, paste_text, hwnd, restore=False)
-                            state["inserted"] += paste_text
-                            state["pasted"] = True
-                    except Exception as e:
-                        self.log.exception("Вставка текста")
-                        if final:
-                            self.toast("Голосовой ввод: не удалось вставить текст — он в буфере обмена.", seconds=8)
-                if kind == "pause":
-                    state["offset"] = len(state["inserted"])
-                    state["live_from"] = 0
-                    state["stable"] = ""
-                elif kind == "live" and not err and advance:
-                    state["live_from"] = advance
-                    state["stable"] = new_stable
+            target, error = "", ""
+            try:
+                samples = source.stop() if final else source
                 if final:
-                    clip, pasted = state["clip"], state.get("pasted", False)
-                    self._dictation_sessions.pop(sid, None)
-                    if pasted and clip is not dictation.CLIPBOARD_UNSET:
-                        # Буфер возвращаем один раз в конце — снимок со старта сессии.
-                        def restore_clip():
-                            try:
-                                self.root.clipboard_clear()
-                                if clip:
-                                    self.root.clipboard_append(clip)
-                            except tk.TclError:
-                                pass
-                        self.root.after(2500, restore_clip)
-                pending = getattr(self, "_dictation_pending", None)
-                if pending is not None:
-                    self._dictation_pending = None
-                    self._dictation_process(pending[0], pending[1], "final", pending[2])
-            self._ui_calls.put((done, ()))
+                    error = source.error
+                with self._dictation_load_lock():
+                    target = phrase.recognize(state["engine"], samples, state["language"],
+                                              final=kind != "live", stable_only=stable_only)
+                if final and not target and not state["completed"] and not error:
+                    error = "не удалось распознать речь"
+                if final and not state["auto"] and target and state["mode"] in dictation.PROMPTS:
+                    mode = state["mode"]
+                    try:
+                        answer = self.llm_router().stream(dictation.ai_messages(mode, target),
+                                                          lambda _t: None, meeting="голосовой ввод")
+                        target = dictation.accept_ai(target, answer, mode)
+                    except Exception as e:
+                        self.log.warning("Голосовой ввод: обработка ИИ не удалась: %s", e)
+            except Exception as e:
+                self.log.exception("Голосовой ввод")
+                target = "" if kind == "live" else phrase.text(state["engine"], final=True)
+                error = str(e)
+            self._ui_calls.put((self._dictation_result, (sid, kind, target, error)))
         threading.Thread(target=work, name="dictation", daemon=True).start()
+
+    def _dictation_result(self, sid, kind, target, error, attempt=0):
+        state = self._dictation_sessions[sid]
+        if not state["blocked"] and attempt < 20 and dictation.modifiers_down():
+            # Дождаться отпускания клавиш сочетания завершения.
+            self.root.after(40, self._dictation_result, sid, kind, target, error, attempt + 1)
+            return
+        try:
+            if error and kind != "live":
+                state["error"] = error
+                self._journal_note("Голосовой ввод: ошибка", error)
+            if not target and kind == "live":
+                return
+            full = state["completed"] + target
+            if kind == "pause":
+                if full:
+                    full = full.rstrip() + " "
+                state["completed"] = full
+                state["phrase"] = dictation.Phrase()
+            if full and full != state["inserted"] and not state["blocked"]:
+                backs, text = dictation.plan_update(state["inserted"], full)
+                try:
+                    state["writer"].replace(self.root, backs, text)
+                    state["inserted"] = full
+                except Exception as e:
+                    state["blocked"] = True
+                    self.log.warning("Ввод в исходное поле остановлен: %s", e)
+            if kind == "final":
+                self._dictation_sessions.pop(sid, None)
+                if sid == self._dictation_sid:
+                    self._close_dictation_toast()
+                if not self._dictation_sessions and getattr(self, "tq", None) is not None:
+                    self.tq.set_paused(self._pause_transcription())
+                if full.strip():
+                    self._last_dictation = full.strip()
+                if state["blocked"] and full.strip():
+                    self.toast("Ввод прерван. Можно скопировать всю диктовку.", seconds=15,
+                               action=("Скопировать", lambda: self.copy_dictation(full.strip())))
+                elif state.get("error"):
+                    self.toast("Голосовой ввод: " + state["error"], seconds=8)
+        finally:
+            self._dictation_busy = False
+            if self._dictation_pending:
+                self._dictation_process(*self._dictation_pending.pop(0))
+
+    def copy_dictation(self, text=None):
+        text = text or self._last_dictation
+        if not text:
+            self.toast("Пока нет готовой диктовки.", seconds=4)
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def _pause_transcription(self):
+        return bool(self._dictation_sessions) or (self.detector.blocks_analysis and self.auto_pause.get())
 
     def transcribe_queue(self):
         if getattr(self, "tq", None) is None:
             self.tq = tr_mod.TranscriptionQueue(
-                self.make_asr_engine, language=self.settings.get("language", "ru"), log=self.log,
+                self.make_asr_engine, language=self._asr_language(), log=self.log,
                 on_done=lambda key, st: self._ui_calls.put((self._transcribed, (key, st))))
         return self.tq
 
@@ -919,7 +953,12 @@ class App(MainWindow):
 
     def toggle_confidential(self, wav):
         now = not self.is_confidential(wav)
-        privacy.set_confidential(wav, now)
+        try:
+            privacy.set_confidential(wav, now)
+        except (OSError, ValueError):
+            messagebox.showerror("Конфиденциальность", "Не удалось изменить описание встречи. "
+                                 "Проверьте файл и доступ к нему.", parent=self.root)
+            return
         self._journal_note("Встреча помечена как конфиденциальная" if now else "Пометка «Конфиденциально» снята",
                            Path(wav).stem, "user")
         self.refresh_records()
@@ -998,7 +1037,7 @@ class App(MainWindow):
                 return
             tried.update(str(p) for p in todo)
             q = self.transcribe_queue()
-            q.set_paused(self.detector.blocks_analysis)
+            q.set_paused(self._pause_transcription())
             added = [p for p in todo if q.add(p)]
             if added:
                 self._journal_note("Расшифровка поставлена в очередь", f"Записи без расшифровки: {len(added)}", "auto")
@@ -1013,7 +1052,7 @@ class App(MainWindow):
             messagebox.showerror("Расшифровка", why, parent=self.root)
             return
         q = self.transcribe_queue()
-        q.set_paused(self.auto_pause.get() and self.detector.blocks_analysis)
+        q.set_paused(self._pause_transcription())
         added = [p for p in paths if q.add(p)]
         if added:
             self._journal_note("Расшифровка поставлена в очередь", f"Файлов: {len(added)}", "user")
@@ -1069,6 +1108,8 @@ class App(MainWindow):
 
         def work():
             try:
+                if self.is_confidential(wav):
+                    return
                 kanban_sync.push(token, wav, with_transcript=with_text)
                 self.cloud_log.add("Канбан", Path(wav).stem,
                                    "итоги, задачи и расшифровка" if with_text else "итоги и задачи")
@@ -1144,12 +1185,17 @@ class App(MainWindow):
 
         def work():
             try:
+                if self.is_confidential(wav):
+                    return
                 try:
                     crm_sync.push(self.crm_client(), wav, with_transcript=with_text)
                 except crm_sync.CrmError as e:
                     if not (crm_sync.address_problem(e) and self.crm_rediscover()):
                         raise
-                    crm_sync.push(self.crm_client(), wav, with_transcript=with_text)   # по новому адресу
+                    if not self.is_confidential(wav):
+                        crm_sync.push(self.crm_client(), wav, with_transcript=with_text)   # по новому адресу
+                    else:
+                        return
                 self.cloud_log.add("CRM", Path(wav).stem, "итоги, задачи и расшифровка" if with_text else "итоги и задачи")
                 note = ("Протокол отправлен в CRM", Path(wav).stem)
             except crm_sync.CrmError as e:
@@ -1308,7 +1354,9 @@ class App(MainWindow):
         compact=True — совсем маленькое, без кнопки «Закрыть» (для голосового ввода).
         Во время встречи (если не отключено в настройках) обычные уведомления
         откладываются до её конца — всплывающие окна на общем экране не нужны."""
-        if not compact and self._quiet_enabled() and self.detector.in_meeting:
+        if self._quiet_enabled() and self.detector.in_meeting:
+            if compact:
+                return None
             queue = getattr(self, "_deferred_toasts", None)
             if queue is None:
                 queue = self._deferred_toasts = []
@@ -1321,8 +1369,9 @@ class App(MainWindow):
             win.attributes("-topmost", True)
             frame = ttk.Frame(win, padding=8 if compact else 12, relief="solid")
             frame.pack()
-            ttk.Label(frame, text=text, font=("Segoe UI", 9 if compact else 10, "bold"),
-                      wraplength=200 if compact else 320).pack(anchor="w")
+            win.label = ttk.Label(frame, text=text, font=("Segoe UI", 9 if compact else 10, "bold"),
+                                  wraplength=200 if compact else 320)
+            win.label.pack(anchor="w")
             if not compact:
                 row = ttk.Frame(frame); row.pack(anchor="e", pady=(8, 0))
                 if path is not None:
@@ -1501,7 +1550,7 @@ class App(MainWindow):
         if not found or getattr(self, "_update_toast", None) is not None:
             return
         version = found[0]
-        busy = self.recorder is not None or self.detector.in_meeting or self.detector.state != IDLE
+        busy = self.recorder is not None or self.detector.state != IDLE or bool(self._dictation_sessions)
         what = daily.update_offer(version, self.settings, time.time(), busy)
         if what == "wait":
             try:
@@ -1639,10 +1688,15 @@ class App(MainWindow):
             self.root.after(1500, self.quit_app)
         threading.Thread(target=work, name="update-download", daemon=True).start()
 
+    def _save_journal_entry(self, data):
+        try:
+            self._insert_journal_row(self.store.log(data), select=True)
+        except Exception:
+            self.log.exception("Не удалось обновить журнал встречи")
+
     def _journal_note(self, event, reason, initiator="auto", **extra):
-        entry = self.store.log({"prev": self.detector.state, "new": self.detector.state, "event": event,
-                                "reason": reason, "initiator": initiator, **extra})
-        self._insert_journal_row(entry, select=True)
+        self._save_journal_entry({"prev": self.detector.state, "new": self.detector.state, "event": event,
+                                  "reason": reason, "initiator": initiator, **extra})
         self.log.info("%s | %s | %s", event, reason, extra)
 
     def toggle_recording_button(self):
@@ -1653,12 +1707,14 @@ class App(MainWindow):
         else:
             self.start_recording("Пользователь начал запись", "user", by_meeting=self.detector.in_meeting)
 
-    def toggle_mic_mute(self):
+    def toggle_mic_mute(self, hold=False):
         """Выключить/включить свой голос в записи (участники вас слышат как обычно)."""
         rec = self.recorder
         if rec is None:
             return
-        rec.set_mic_muted(not rec.mic_muted)
+        rec.set_mic_muted(hold or not rec.mic_muted)
+        self._mic_on_hold = hold
+        self._muted_speech_asked = False
         self._journal_note("Микрофон в записи " + ("выключен" if rec.mic_muted else "включён"),
                            "Ваш голос не записывается" if rec.mic_muted else "Ваш голос снова записывается",
                            "user")
@@ -1685,18 +1741,24 @@ class App(MainWindow):
         if rec is None or not rec.mic_muted or not getattr(rec, "muted_speech", False):
             return
         rec.muted_speech = False
-        if self.settings.get("auto_unmute_mic", True):
+        if getattr(self, "_mic_on_hold", False):
+            return
+        quiet = self._quiet_enabled() and self.detector.in_meeting
+        if self.settings.get("auto_unmute_mic", False):
             self.toggle_mic_mute()
             self._journal_note("Микрофон в записи включён сам", "Вы заговорили, а микрофон в записи был выключен",
                                "auto")
-            self.toast("Вы заговорили — ваш микрофон в записи снова включён.", seconds=12,
-                       action=("Выключить снова", lambda: self.recorder is not None
-                               and not self.recorder.mic_muted and self.toggle_mic_mute()))
+            if not quiet:
+                self.toast("Звук в микрофоне — ваш микрофон в записи снова включён.", seconds=12,
+                           action=("Выключить снова", lambda: self.recorder is rec
+                                   and not rec.mic_muted and self.toggle_mic_mute(hold=True)))
         elif not getattr(self, "_muted_speech_asked", False):
             self._muted_speech_asked = True
-            self.toast("Вы говорите, а ваш микрофон в записи выключен.", seconds=20,
-                       action=("Включить", lambda: self.recorder is not None and self.recorder.mic_muted
-                               and self.toggle_mic_mute()))
+            self.last_event_text = "Есть звук, но ваш микрофон в записи выключен."
+            if not quiet:
+                self.toast(self.last_event_text, seconds=20,
+                           action=("Включить", lambda: self.recorder is rec and rec.mic_muted
+                                   and self.toggle_mic_mute()))
 
     def toggle_system_mute(self):
         """Не писать звук компьютера (собеседники и системные звуки) / снова писать."""
@@ -1753,6 +1815,7 @@ class App(MainWindow):
             self.refresh_status()
             return
         self.recorder = rec
+        self._mic_on_hold = self._muted_speech_asked = False
         self._sync_google_calendar_title(self.rec_folder / (rec.stem + ".wav"))
         self.rec_by_meeting = by_meeting
         self.rec_errors_seen = set()
@@ -1781,7 +1844,57 @@ class App(MainWindow):
     def stop_app_mute(self):
         muter, self.app_muter = self.app_muter, None
         if muter is not None:
-            muter.stop()        # синхронно: звук программ возвращён до конца остановки записи
+            self._stopping_muters.append(muter)
+            muter.stop(wait=False)  # Core Audio иногда отвечает несколько секунд
+
+    def _return_sounds(self, why=""):
+        try:
+            self.stop_app_mute()
+        except Exception:
+            self.log.exception("Не удалось остановить приглушение программ")
+        self.restore_win_sounds(why)
+
+    def _retry_sound_restore(self):
+        """Проверить отложенные изменения, например после возвращения гарнитуры."""
+        try:
+            self._stopping_muters = [m for m in self._stopping_muters if m.stopping]
+            if not self.detector.in_meeting:
+                self._restore_dnd()
+            if self.recorder is None or getattr(self, "sounds_forced_on", False):
+                self.restore_win_sounds()
+                if self.apps_backup.exists() and not self._stopping_muters:
+                    self._restore_apps()
+        finally:
+            self.root.after(5000, self._retry_sound_restore)
+
+    def _restore_apps(self, manual=False):
+        if self._restore_worker is not None and self._restore_worker.is_alive():
+            return
+
+        def work():
+            before = appmute.pending_names(self.apps_backup)
+            appmute.restore_backup(self.apps_backup, self.log)
+            pending = appmute.pending_names(self.apps_backup)
+            if manual or before != pending:
+                self._ui_calls.put((self._sound_report, (before, pending, manual)))
+
+        self._restore_worker = threading.Thread(target=work, name="restore-sounds", daemon=True)
+        self._restore_worker.start()
+
+    def _sound_report(self, before, pending, manual):
+        lines = [name + (": ожидаю восстановления" if name in pending else ": звук возвращён") for name in before]
+        for label, path in (("Звуки Windows", self.sounds_backup), ("Уведомления Windows", self.toasts_backup)):
+            lines.append(label + (": ожидаю восстановления" if path.exists() else ": нет ожидающих изменений"))
+        self._journal_note("Восстановление звука", "; ".join(lines), "user" if manual else "auto")
+        if manual and not self.detector.in_meeting:
+            self.toast("\n".join(lines), seconds=15)
+
+    def restore_all_sounds(self):
+        if self.recorder is not None or self.detector.in_meeting:
+            return
+        self._return_sounds("Восстановление вручную")
+        self._restore_dnd("Восстановление вручную")
+        self._restore_apps(manual=True)
 
     def mute_win_sounds(self):
         if not winsounds.supported() or winsounds.is_muted(self.sounds_backup):
@@ -1802,7 +1915,7 @@ class App(MainWindow):
         except Exception:
             self.log.exception("Звуки Windows не восстановлены")
             return
-        if n:
+        if n and not winsounds.is_muted(self.sounds_backup):
             self._journal_note("Звуки Windows включены", why or "Запись закончилась", "auto")
 
     def sounds_are_muted(self):
@@ -1815,6 +1928,7 @@ class App(MainWindow):
     def _apply_quiet_mode(self):
         """Встреча идёт — системные уведомления выключены, свои отложены. Встреча кончилась — всё вернуть."""
         if self._quiet_enabled() and self.detector.in_meeting:
+            self._close_dictation_toast()
             self._enable_dnd()
             return
         self._restore_dnd()
@@ -1849,8 +1963,10 @@ class App(MainWindow):
         if not queue:
             return
         self._deferred_toasts = []
-        for text, path, seconds, action in queue:
-            self.toast(text, path=path, seconds=seconds, action=action)
+        text, path, seconds, action = queue[-1]
+        if len(queue) > 1:
+            text = f"Уведомлений за время встречи: {len(queue)}.\n" + text
+        self.toast(text, path=path, seconds=seconds, action=action)
 
     def _tray_notify(self, text, title="Meeting Hub"):
         if self._quiet_enabled() and self.detector.in_meeting:
@@ -1874,10 +1990,9 @@ class App(MainWindow):
         rec = self.recorder
         if rec is None:
             return
+        rec.request_stop()
         self.recorder = None
         self.rec_by_meeting = False
-        self.restore_win_sounds()
-        self.stop_app_mute()
 
         def work():
             try:
@@ -1891,6 +2006,7 @@ class App(MainWindow):
         th = threading.Thread(target=work, name="rec-save", daemon=True)
         self._saving_threads.append(th)
         th.start()
+        self._return_sounds()
         self.refresh_status()
 
     def _recording_saved(self, result, error, reason, initiator, thread):
@@ -1910,11 +2026,12 @@ class App(MainWindow):
                 self.last_event_text = "Запись без звука: микрофон и звук компьютера недоступны."
                 self._journal_note("Запись без звука", note, initiator, file=result["path"].name)
             else:
-                self.last_event_text = "Запись сохранена: " + result["path"].name
-                self._journal_note("Запись сохранена", note, initiator, file=result["path"].name)
+                status = "Запись сохранена с пропусками" if result["errors"] else "Запись сохранена"
+                self.last_event_text = status + ": " + result["path"].name
+                self._journal_note(status, note, initiator, file=result["path"].name)
                 if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
                     q = self.transcribe_queue()
-                    q.set_paused(self.detector.blocks_analysis)
+                    q.set_paused(self._pause_transcription())
                     q.add(result["path"])
         self.refresh_records()
         self.refresh_status()
@@ -1933,11 +2050,13 @@ class App(MainWindow):
                     self._journal_note("Запись заблокирована", hint)
                 self._journal_note("Ошибка записи", err)
                 self.last_event_text = "Проблема с записью: " + err
-        if health and all(info.get("error") and not info.get("started") for info in health.values()):
+        if any(info.get("disk_error") for info in health.values()):
+            self.stop_recording("Ошибка записи на диск", "auto")
+            return
+        if health and all(info.get("error") and info.get("ended") for info in health.values()):
             hint = rec_mod.blocker_hint() or "Проверьте доступ к микрофону и звуку компьютера, затем начните запись заново."
             self.stop_recording("Запись остановлена: оба источника звука недоступны", "auto")
-            messagebox.showerror("Запись без звука", "Запись остановлена: ни микрофон, ни звук компьютера не открылись.\n\n" + hint,
-                                 parent=self.root)
+            self.toast("Запись остановлена: оба источника звука недоступны.\n\n" + hint)
 
     def _recover_recordings(self):
         try:
@@ -2195,10 +2314,10 @@ class App(MainWindow):
             if pattern and pattern.strip():
                 self.add_pattern(pattern, entry.get("label", ""), "ignore", example=entry["title"])
 
-    def add_pattern(self, pattern, label, kind, example=""):
+    def add_pattern(self, pattern, label, kind, example="", source="user"):
         try:
-            added = self.store.add_pattern(pattern, label, kind, example=example)
-        except ValueError as e:
+            added = self.store.add_pattern(pattern, label, kind, example=example, source=source)
+        except (OSError, ValueError) as e:
             messagebox.showwarning("Шаблон", str(e))
             return False
         self.detector.set_patterns(self.store.meeting_patterns(), self.store.ignore_patterns())
@@ -2351,12 +2470,16 @@ class App(MainWindow):
                                       on_record=lambda: put((self.toggle_recording_button, ())),
                                       on_quit=lambda: put((self.quit_app, ())),
                                       on_mute=lambda: put((self.toggle_mic_mute, ())),
+                                      on_hold_mic=lambda: put((self.toggle_mic_mute, (True,))),
+                                      on_restore=lambda: put((self.restore_all_sounds, ())),
+                                      in_meeting=lambda: self.detector.in_meeting,
                                       is_muted=lambda: bool(self.recorder and self.recorder.mic_muted),
                                       on_mute_system=lambda: put((self.toggle_system_mute, ())),
                                       is_system_muted=lambda: bool(self.recorder and self.recorder.system_muted),
                                       on_confidential=lambda: put((self.toggle_recording_confidential, ())),
                                       is_confidential=lambda: bool(self.recorder and self.recorder.confidential),
                                       on_dictate=lambda: put((self.toggle_dictation, ())),
+                                      on_copy_dictation=lambda: put((self.copy_dictation, ())),
                                       on_sounds=(lambda: put((self.toggle_win_sounds, ())))
                                       if winsounds.supported() else None,
                                       sounds_muted=lambda: self.sounds_are_muted(),
@@ -2367,12 +2490,19 @@ class App(MainWindow):
             self.tray = None
 
     def quit_app(self):
+        self._closing = True
+        if self._ui_job is not None:
+            self.root.after_cancel(self._ui_job)
+        if getattr(self, "dictation_cap", None) is not None:
+            self.dictation_cap.request_stop()
+            self.dictation_cap = None
+        if self.recorder is not None:
+            self.recorder.request_stop()
         if getattr(self, "hotkey", None) is not None:
             self.hotkey.stop()
-        self.restore_win_sounds("Программа закрыта")
+        self._return_sounds("Программа закрыта")
         self._restore_dnd("Программа закрыта")
-        if self.app_muter is not None:
-            muter, self.app_muter = self.app_muter, None
+        for muter in self._stopping_muters:
             muter.stop()
         if getattr(self, "player", None) is not None:
             self.player.close()
@@ -2444,13 +2574,10 @@ class App(MainWindow):
             self._journal_note("Ошибка итогов", f"{wav.name}: {e}", "auto")
             self.root.after(100, self._next_summary)
             return
-        try:
-            meta = json.loads(Path(wav).with_suffix(".json").read_text(encoding="utf-8"))
-            context = ", ".join(x for x in (meta.get("title"), meta.get("description")) if x)
-            if context:
-                text = f"Тема встречи: {context}\n\n" + text
-        except (OSError, ValueError):
-            pass
+        meta = privacy.read_meta(wav)
+        context = ", ".join(str(x) for x in (meta.get("title"), meta.get("description")) if x)
+        if context:
+            text = f"Тема встречи: {context}\n\n" + text
         self.analysis_source = wav
         self.start_analysis(text, self.settings.get("ollama_model") or DEFAULT_MODEL, automatic=automatic)
 
@@ -2488,7 +2615,8 @@ class App(MainWindow):
                 closed = bool(src) and self.is_confidential(src)
                 stem = Path(src).stem if src else None
                 result = analyze_transcript(transcript, lambda system, user: router.chat_json(
-                    system, user, self.analysis_cancel, meeting=stem, local_only=closed), self.analysis_cancel)
+                    system, user, self.analysis_cancel, meeting=stem,
+                    local_only=closed or bool(src and self.is_confidential(src))), self.analysis_cancel)
                 if self.analysis_cancel.is_set():
                     raise InterruptedError("Обнаружена встреча.")
                 self._ui_calls.put((self.show_result, (result,)))
@@ -2538,7 +2666,6 @@ class App(MainWindow):
             self.log.warning("summary not saved: %s", e)
             return
         try:
-            import importer
             importer.auto_name(src, result)
         except Exception:
             self.log.exception("Название встречи не записано")

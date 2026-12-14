@@ -139,8 +139,9 @@ class GigaAM:
     name = "gigaam"
     size = "gigaam"
 
-    def __init__(self, base_dir, threads=2):
+    def __init__(self, base_dir, threads=2, *, dictating=False):
         self.base_dir, self.threads = Path(base_dir), threads
+        self.dictating = dictating
         self.model = None
         self._part = None
 
@@ -178,6 +179,13 @@ class GigaAM:
     def transcribe(self, samples, language="ru", should_stop=None):
         self.load()
         x = np.asarray(samples, dtype=np.float32)
+        if self.dictating:
+            # Короткое окно диктовки уже выделено из потока. Повторный порог по
+            # громкости отрезал тихую речь и короткие ответы целиком.
+            stream = self.model.create_stream()
+            stream.accept_waveform(RATE, x)
+            self.model.decode_stream(stream)
+            return dictation_words(stream.result, len(x) / RATE)
         out = []
         for a, b in split_speech(x):
             if should_stop is not None:
@@ -189,6 +197,38 @@ class GigaAM:
             if text:
                 out.append({"start": round(a / RATE, 2), "end": round(b / RATE, 2), "text": text})
         return out
+
+
+def dictation_words(result, duration):
+    """GigaAM v2 возвращает буквы и время каждой из них. Граница слова — пробел."""
+    tokens = getattr(result, "tokens", ())
+    times = getattr(result, "timestamps", ())
+    text = " ".join(result.text.split())
+    words = []
+    if tokens and len(tokens) == len(times):
+        start, last, letters = 0.0, 0.0, []
+        for token, at in zip(tokens, times):
+            if token.isspace():
+                if letters:
+                    # Между фразами пробел появляется перед следующим словом. Не
+                    # включать длинную паузу в предыдущее слово: оно задвоится на стыке.
+                    end = float(at) if at - last < 0.24 else last + 0.08
+                    words.append({"text": "".join(letters), "start": start, "end": end, "word": True})
+                    letters = []
+            else:
+                if not letters:
+                    start = float(at)
+                letters.append(token)
+                last = float(at)
+        if letters:
+            # В конце окна после слова может быть секунда тишины. Время последней
+            # буквы точнее длины окна, в том числе при вычитании перекрытия.
+            end = min(duration, last + 0.08)
+            words.append({"text": "".join(letters), "start": start, "end": end, "word": True})
+        if " ".join(w["text"] for w in words) == text:
+            return words
+    # У некоторых версий движка нет разметки по буквам.
+    return [{"text": text, "start": 0.0, "end": duration}] if text else []
 
 
 class GigaAMWithFallback:

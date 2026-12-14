@@ -21,7 +21,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install
-        run: python -m pip install numpy python-docx
+        run: python -m pip install numpy python-docx ruff
+      - name: Undefined names
+        run: python -m ruff check --select F821 .
       - name: Syntax
         run: python -m py_compile app.py meeting_detector.py win_signals.py training_store.py recorder.py audio_check.py support.py transcriber.py analyzer.py report.py daily.py tray.py theme.py ui_main.py widgets.py player.py updater.py importer.py voices.py ui_voices.py chat.py ui_chat.py ai_setup.py ui_ai.py gigachat.py gigaam.py titles.py kanban_sync.py privacy.py modern.py winsounds.py dnd.py appmute.py crm_sync.py dictation.py launcher.py
       - name: Unit tests

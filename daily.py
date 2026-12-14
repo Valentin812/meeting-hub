@@ -61,9 +61,17 @@ STEM_RE = re.compile(r"^\d{8}_\d{6}$")
 
 
 def has_text(wav):
-    """У записи есть расшифровка — значит, аудио можно удалять без потери содержания."""
+    """Заголовок без распознанных реплик и повреждённые файлы не заменяют аудио."""
     wav = Path(wav)
-    return wav.with_name(wav.stem + ".transcript.json").exists() and wav.with_suffix(".txt").exists()
+    try:
+        data = json.loads(wav.with_suffix(".transcript.json").read_text(encoding="utf-8"))
+        text = wav.with_suffix(".txt").read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return False
+    segments = data.get("segments") if isinstance(data, dict) else None
+    return bool(isinstance(segments, list) and segments and all(
+        isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
+        and s["text"].strip() in text for s in segments))
 
 
 def audio_cleanup(folder, keep_days, now=None, protect=()):
@@ -95,9 +103,8 @@ def audio_cleanup(folder, keep_days, now=None, protect=()):
         freed += st.st_size
         meta = wav.with_suffix(".json")
         try:
-            data = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
-            data["audio_deleted"] = True
-            meta.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            import importer
+            importer.write_meta(meta, {"audio_deleted": True})
         except (OSError, ValueError):
             pass
     return removed, freed
