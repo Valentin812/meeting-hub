@@ -93,6 +93,68 @@ def flowify(frame, vgap=6):
     return frame
 
 
+def _limit_window_redraw(root):
+    """Tk сам обновляет изменившиеся виджеты при Configure. Не просим Windows
+    вдобавок перерисовать всех их потомков при изменении размера каждого."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    user = ctypes.windll.user32
+    gcl_style, redraw = -26, 0x0001 | 0x0002  # CS_VREDRAW | CS_HREDRAW
+    name = ctypes.create_unicode_buffer(32)
+    # Только два локальных класса Tk нашего процесса, после появления рамки окна.
+    for handle in (root.winfo_id(), int(root.frame(), 0)):
+        hwnd = w.HWND(handle)
+        if user.GetClassNameW(hwnd, name, len(name)) and name.value in ("TkChild", "TkTopLevel"):
+            style = user.GetClassLongW(hwnd, gcl_style)
+            if style & redraw:
+                user.SetClassLongW(hwnd, gcl_style, style & ~redraw)
+
+
+def _sizing_window():
+    """Именно интерактивное перемещение/растяжение окна в потоке Tk."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class ThreadInfo(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("windows", w.HWND * 6), ("caret", w.RECT)]
+
+    info = ThreadInfo(ctypes.sizeof(ThreadInfo))
+    tid = ctypes.windll.kernel32.GetCurrentThreadId()
+    return ctypes.windll.user32.GetGUIThreadInfo(tid, ctypes.byref(info)) and info.flags & 2  # GUI_INMOVESIZE
+
+
+def fill_window(body):
+    """При растягивании окна пересчитываем панели и переносы строк после короткой паузы."""
+    if not is_windows():
+        body.pack(fill="both", expand=True)
+        return
+    root = body.master
+    size = job = None
+
+    def fit():
+        nonlocal job
+        job = None
+        body.place(x=0, y=0, width=size[0], height=size[1])
+
+    def resize(event):
+        nonlocal size, job
+        if event.widget is not root or size == (event.width, event.height):
+            return  # в том числе перенос за заголовок без изменения размеров
+        first = size is None
+        size = event.width, event.height
+        if first:
+            _limit_window_redraw(root)
+        if job is not None:
+            root.after_cancel(job)
+        if not first and _sizing_window():
+            job = root.after(75, fit)
+        else:
+            fit()
+
+    root.bind("<Configure>", resize, add="+")
+
+
 def auto_scroll(widget, style="Vertical.TScrollbar"):
     """Показывать полосу прокрутки у виджета с pack только при переполнении."""
     bar = ttk.Scrollbar(widget.master, style=style, command=widget.yview)
@@ -167,6 +229,10 @@ class Appearance(ttk.Frame):
         self.sample.configure(state="disabled")
         self.sample.pack(fill="x")
         self.restyle(pal)
+
+    def destroy(self):
+        super().destroy()
+        self.mode = self.text_size = None  # освобождаем в потоке Tk, до сборки циклических ссылок
 
     def restyle(self, pal):
         self.pal = pal

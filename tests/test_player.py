@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -48,6 +49,7 @@ class PlayerTest(unittest.TestCase):
         self.p = player.Player(lambda: self.out)
 
     def tearDown(self):
+        self.p.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def test_mono_mix_without_clipping(self):
@@ -91,6 +93,62 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(len(data), 4800 * 2 * 2)
         self.assertTrue(more)
         self.assertAlmostEqual(self.p.position, 0.1, places=2)
+
+    def test_jump_reads_only_near_target_and_updates_across_buffer_edges(self):
+        rate = 16000
+        samples = (np.arange(30 * rate) % 31000).astype("<i2")
+        with wave.open(str(self.wav), "wb") as w:
+            w.setparams((1, 2, rate, 0, "NONE", "NONE"))
+            w.writeframes(samples.tobytes())
+        reads = []
+        original = wave.Wave_read.readframes
+
+        def read(wav, count):
+            reads.append((wav.tell(), count))
+            return original(wav, count)
+
+        with mock.patch.object(wave.Wave_read, "readframes", read):
+            self.p.load(self.wav)
+            self.p.seek(26)
+            self.assertFalse(reads)
+            data = b"".join(self.p.pull(1024)[0] for _ in range(40))
+            self.assertEqual(data, samples[26 * rate:26 * rate + 40960].tobytes())
+            self.assertTrue(all(start >= 26 * rate and n <= 3 * rate for start, n in reads))
+            self.assertLess(len(reads), 5)
+            self.p.seek(1)
+            self.assertEqual(self.p.pull(200)[0], samples[rate:rate + 200].tobytes())
+        self.wav.rename(self.dir / "moved.wav")  # между чтениями файл не заблокирован
+
+    def test_speed_preserves_pitch_and_uses_the_source_clock(self):
+        rate = 16000
+        tone = np.sin(np.arange(rate * 4) * (2 * np.pi * 440 / rate))
+        with wave.open(str(self.wav), "wb") as w:
+            w.setparams((1, 2, rate, 0, "NONE", "NONE"))
+            w.writeframes((tone * 10000).astype("<i2").tobytes())
+        self.p.load(self.wav)
+        self.p.play()
+        for speed in (.5, 1.25, 2):
+            self.p.set_speed(speed)
+            self.p.seek(.5)
+            data = b"".join(self.p.pull_converted(1024, 48000, 1)[0] for _ in range(48))
+            self.assertAlmostEqual(self.p.position, .5 + speed * 1.024)
+            sound = np.frombuffer(data, dtype="<i2")
+            self.assertAlmostEqual(np.abs(np.fft.rfft(sound[:48000])).argmax(), 440, delta=2)
+        self.p.set_speed(1)
+        self.assertAlmostEqual(self.p.position, 2.548)
+        self.assertEqual(self.out.started, 1)
+
+    def test_seek_discards_old_audio_and_slow_play_finishes(self):
+        self.p.load(self.wav)
+        self.p.set_speed(.75)
+        self.p.play()
+        self.out.pull(333)
+        self.p.seek(1.97)
+        data, more = self.out.pull(1000)
+        self.assertFalse(more)
+        self.assertEqual(data[-500:], bytes(500))
+        self.assertEqual(self.p.position, 2.0)
+        self.assertFalse(self.p.playing)
 
     def test_falls_back_to_second_backend(self):
         class Broken:

@@ -3,6 +3,8 @@ import os
 import sys
 import unittest
 from datetime import date
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -43,6 +45,47 @@ class Helpers(unittest.TestCase):
         self.assertEqual(ui_main.display_title(dict(data, title="Замечания | MRM meet")), "Замечания | MRM meet")
         self.assertEqual(ui_main.display_title(dict(data, window="Продукт | Цены")), "Продукт | Цены")
         self.assertEqual(ui_main.display_title({"meeting": "Zoom"}), "Zoom")
+
+    def test_word_cues_use_recognition_times_or_progress_within_the_line(self):
+        body = "Да, да. Потом."
+        stamps = [2.4, 3.8, 4.1]
+        cues = ui_main.word_cues(body, 2, 6, stamps)
+        self.assertEqual([(t, body[a:b]) for t, a, b in cues], [(2.4, "Да,"), (3.8, "да."), (4.1, "Потом.")])
+        estimated = ui_main.word_cues(body, 2, 6)
+        self.assertEqual(estimated[0][0], 2)
+        self.assertTrue(2 < estimated[1][0] < estimated[2][0] < 6)
+        for invalid in ([2], [4, 2, 3], [None, 3, 5], [2, 3, 10]):
+            self.assertEqual(ui_main.word_cues(body, 2, 6, invalid), estimated)
+
+    def test_only_the_final_resize_reflows_the_window(self):
+        widgets = ui_main.widgets
+        root = mock.Mock()
+        body = mock.Mock(master=root)
+        jobs = {}
+
+        def schedule(_delay, callback):
+            token = object()
+            jobs[token] = callback
+            return token
+
+        root.after.side_effect = schedule
+        root.after_cancel.side_effect = jobs.pop
+        with mock.patch.object(widgets, "is_windows", return_value=True), \
+                mock.patch.object(widgets, "_limit_window_redraw"), \
+                mock.patch.object(widgets, "_sizing_window", return_value=True) as sizing:
+            widgets.fill_window(body)
+            resize = root.bind.call_args.args[1]
+            for widget, width in [(root, 900), (root, 900), (body, 420), (root, 920), (root, 950)]:
+                resize(SimpleNamespace(widget=widget, width=width, height=600))
+            body.place.assert_called_once_with(x=0, y=0, width=900, height=600)
+            self.assertEqual(sizing.call_count, 2)
+            self.assertEqual(len(jobs), 1)
+            jobs.popitem()[1]()
+            body.place.assert_called_with(x=0, y=0, width=950, height=600)
+            sizing.return_value = False
+            resize(SimpleNamespace(widget=root, width=1200, height=800))
+            body.place.assert_called_with(x=0, y=0, width=1200, height=800)
+            self.assertFalse(jobs)
 
 
 if __name__ == "__main__":

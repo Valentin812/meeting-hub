@@ -264,6 +264,12 @@ def _elements(root, st, pal, k, P):
         keep.append(im)
         return str(im)
 
+    def wide(rows, extra=160):
+        # ttk повторяет середину картинки, а не растягивает её. Заранее удлиняем
+        # однотонную часть полосы; width у элемента сохраняет исходный минимум.
+        x = len(rows[0]) // 2
+        return img([row[:x] + [row[x]] * extra + row[x:] for row in rows])
+
     def element(name, first, *states, **opts):
         try:
             st.element_create(name, "image", first, *states, **opts)
@@ -284,11 +290,11 @@ def _elements(root, st, pal, k, P):
     r, bh, bw_ = (px(9) if pixel else px(6) if mac else px(9)), px(36), px(36)
     # кнопки
     def button(prefix, fill, border, hover, press, off, corner=bg, quiet=False):
-        return element(prefix, img(box(bw_, bh, r, fill, border, corner, bwid, bevel=pixel)),
-                       ("disabled", img(box(bw_, bh, r, off, off if quiet else br, corner, bwid))),
-                       ("pressed", img(box(bw_, bh, r, press, press if quiet else border, corner, bwid))),
-                       ("active", img(box(bw_, bh, r, hover, hover if quiet else border, corner, bwid, bevel=pixel))),
-                       border=(r, r, r, r), sticky="nswe", padding=(r // 2, 2, r // 2, 2))
+        return element(prefix, wide(box(bw_, bh, r, fill, border, corner, bwid, bevel=pixel)),
+                       ("disabled", wide(box(bw_, bh, r, off, off if quiet else br, corner, bwid))),
+                       ("pressed", wide(box(bw_, bh, r, press, press if quiet else border, corner, bwid))),
+                       ("active", wide(box(bw_, bh, r, hover, hover if quiet else border, corner, bwid, bevel=pixel))),
+                       width=bw_, border=(r, r, r, r), sticky="nswe", padding=(r // 2, 2, r // 2, 2))
     button(P + "Button.border", pal["btn"], br, pal["hover"], mix(pal["hover"], br, 0.6), bg)
     if side != bg:
         button(P + "Side.border", nav["btn"], nav["border"], nav["hover"], mix(nav["hover"], nav["border"], .6), side, side)
@@ -320,10 +326,10 @@ def _elements(root, st, pal, k, P):
 
         def field(name, corner, colors):
             fill = colors["surface"]
-            element(name, img(box(px(34), fh, fr, fill, colors["border"], corner, fbw)),
-                    ("focus", img(box(px(34), fh, fr, fill, colors["accent"], corner, 2 * px(1) if pixel else px(1.5)))),
-                    ("disabled", img(box(px(34), fh, fr, bg, br, corner, fbw))),
-                    border=(fr, fr, fr, fr), sticky="nswe", padding=(px(6), px(2), px(6), px(2)))
+            element(name, wide(box(px(34), fh, fr, fill, colors["border"], corner, fbw)),
+                    ("focus", wide(box(px(34), fh, fr, fill, colors["accent"], corner, 2 * px(1) if pixel else px(1.5)))),
+                    ("disabled", wide(box(px(34), fh, fr, bg, br, corner, fbw))),
+                    width=px(34), border=(fr, fr, fr, fr), sticky="nswe", padding=(px(6), px(2), px(6), px(2)))
         field(P + "Entry.field", bg, pal)
         field(P + "SideEntry.field", side, nav)
         for style_name, fld in (("TEntry", P + "Entry.field"), ("Side.TEntry", P + "SideEntry.field")):
@@ -363,26 +369,26 @@ def _elements(root, st, pal, k, P):
     # вкладки: линия снизу, у выбранной — акцентная
     th = px(38)
     if pixel:
-        pt = lambda fill: img(pixel_tab_rows(px(30), th, px(3), fill, br, bg, 2 * px(1)))
+        pt = lambda fill: wide(pixel_tab_rows(px(30), th, px(3), fill, br, bg, 2 * px(1)))
         element(P + "tab", pt(pal["btn"]), ("selected", pt(accent)), ("active", pt(pal["hover"])),
-                border=(px(9), px(9), px(9), px(1)), sticky="nswe", padding=(0, 0, 0, 0))
+                width=px(30), border=(px(9), px(9), px(9), px(1)), sticky="nswe", padding=(0, 0, 0, 0))
     elif mac:                                    # как переключатель в macOS: выбранная — белая «таблетка»
         track = pal["hover"]
-        seg = lambda fill, edge: img(segment_rows(px(30), px(32), px(2), px(7), fill, edge, track))
+        seg = lambda fill, edge: wide(segment_rows(px(30), px(32), px(2), px(7), fill, edge, track))
         element(P + "tab", seg(track, track), ("selected", seg(sf, br)), ("active", seg(mix(track, sf, 0.5), track)),
-                border=(px(10), px(10), px(10), px(10)), sticky="nswe", padding=(0, 0, 0, 0))
+                width=px(30), border=(px(10), px(10), px(10), px(10)), sticky="nswe", padding=(0, 0, 0, 0))
     else:
-        element(P + "tab", img(underline_tab_rows(px(30), th, bg, br)),
-                ("selected", img(underline_tab_rows(px(30), th, bg, br, accent, px(3)))),
-                ("active", img(underline_tab_rows(px(30), th, pal["hover"], br))),
-                border=(px(4), px(4), px(4), px(4)), sticky="nswe", padding=(0, 0, 0, 0))
+        element(P + "tab", wide(underline_tab_rows(px(30), th, bg, br)),
+                ("selected", wide(underline_tab_rows(px(30), th, bg, br, accent, px(3)))),
+                ("active", wide(underline_tab_rows(px(30), th, pal["hover"], br))),
+                width=px(30), border=(px(4), px(4), px(4), px(4)), sticky="nswe", padding=(0, 0, 0, 0))
     meeting_tab = P + "tab"
     if not pixel and not mac:
         meeting_tab = P + "meeting_tab"
         def tab(fill, edge):
-            return img(segment_rows(px(32), th, px(1), px(9), fill, edge, bg))
+            return wide(segment_rows(px(32), th, px(1), px(9), fill, edge, bg))
         element(meeting_tab, tab(bg, bg), ("selected", tab(sf, br)), ("active", tab(pal["hover"], pal["hover"])),
-                border=px(11), sticky="nswe", padding=0)
+                width=px(32), border=px(11), sticky="nswe", padding=0)
     for style, item in (("TNotebook.Tab", P + "tab"), ("Meeting.TNotebook.Tab", meeting_tab)):
         layout(style, [(item, {"sticky": "nswe", "children": [
             ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
@@ -392,12 +398,21 @@ def _elements(root, st, pal, k, P):
     # Вкладки встречи — без второй прямоугольной рамки за листом документа.
     if not pixel:
         layout("Meeting.TNotebook", [("Notebook.padding", {"sticky": "nswe"})], [])
+        # Большой лист рисуем штатной заливкой и рамкой clam. Картинки нужны
+        # только в углах: иначе ttk замощает весь документ плитками 8×8.
         radius = px(14)
-        element(P + "paper", img(box(px(36), px(36), radius, sf, br, bg)), border=radius, sticky="nswe")
-        layout("Paper.TFrame", [(P + "paper", {"sticky": "nswe"})], [P + "paper"])
+        paper = rounded_rows(2 * radius, 2 * radius, radius, sf, br, bg)
+        corners = []
+        for anchor in ("nw", "ne", "sw", "se"):
+            x = radius if "e" in anchor else 0
+            y = radius if "s" in anchor else 0
+            name = P + "paper_" + anchor
+            element(name, img([row[x:x + radius] for row in paper[y:y + radius]]), sticky=anchor)
+            corners.append((name, {"sticky": anchor}))
+        layout("Paper.TFrame", [("Paper.field", {"sticky": "nswe"}), *corners], [name for name, _ in corners])
         # У шкалы сохраняем имена trough и slider: ttk использует их при перемотке мышью.
         track, knob = P + "Player.trough", P + "Player.slider"
-        element(track, img(box(px(12), px(5), px(2), br, br, bg)), border=px(2), sticky="we")
+        element(track, wide(box(px(12), px(5), px(2), br, br, bg), 640), width=px(12), border=px(2), sticky="we")
         element(knob, img(box(px(16), px(16), px(8), accent, accent, bg)), sticky="")
         layout("Player.Horizontal.TScale", [(track, {"sticky": "we", "children": [
             (knob, {"side": "left", "sticky": ""})]})], [track, knob])

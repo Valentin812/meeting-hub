@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Прослушивание записи внутри программы: пауза, перемотка, переход к реплике.
 
-Запись — стерео (слева вы, справа собеседники); для прослушивания каналы сводятся в один,
-чтобы обе стороны разговора звучали в обоих ушах. Вывод — PortAudio (PyAudioWPatch).
+Запись — стерео (слева вы, справа собеседники); для PortAudio (PyAudioWPatch)
+каналы сводятся в один, чтобы обе стороны разговора звучали в обоих ушах.
 """
 import threading
 import wave
@@ -10,20 +10,23 @@ from pathlib import Path
 
 import numpy as np
 
+SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+
 
 class PlayerError(Exception):
     pass
 
 
-def load_mono(path):
-    """Прочитать WAV Meeting Hub и свести в моно int16. Вернуть (samples, rate)."""
+def load_mono(path, start=0, frames=None):
+    """Прочитать участок WAV с указанного отсчёта и свести в моно int16."""
     with wave.open(str(path), "rb") as w:
         rate, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
         if width != 2:
             raise PlayerError(f"неподдерживаемый формат ({width * 8} бит)")
-        data = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        w.setpos(start)
+        data = np.frombuffer(w.readframes(w.getnframes() if frames is None else frames), dtype="<i2")
     if ch > 1:
-        data = data.reshape(-1, ch).astype(np.int32).sum(axis=1)
+        data = data.reshape(-1, ch).sum(axis=1, dtype=np.int32)
         peak = int(np.abs(data).max()) if len(data) else 0
         if peak > 32767:                              # без перегруза при громких обоих каналах
             data = data * (32767 / peak)
@@ -110,58 +113,53 @@ class PortAudioOut:
             pass
 
 
-class WinsoundOut:
-    """Запасной вывод через системный winmm (как стандартные звуки Windows). Позиция — по часам."""
+class WindowsOut:
+    """Запасной вывод Windows: MCI играет прямо из файла, в том числе с середины.
+    winsound не поддерживает асинхронное воспроизведение из памяти."""
 
     name = "Windows"
 
     def __init__(self):
-        try:
-            import winsound
-        except ImportError as e:
-            raise PlayerError("winsound доступен только в Windows") from e
-        self.ws = winsound
-        self.player = None
-        self.t0 = None
-        self.pos0 = 0
-        self.buf = None
+        import ctypes
+        self.winmm = ctypes.windll.winmm
+        self.reply = ctypes.create_unicode_buffer(256)
+        self.alias = f"mh{id(self)}"
+        self.opened = False
+
+    def _send(self, command):
+        error = self.winmm.mciSendStringW(command, self.reply, len(self.reply), None)
+        if error:
+            self.winmm.mciGetErrorStringW(error, self.reply, len(self.reply))
+            raise PlayerError(f"Windows ({error}): {self.reply.value}")
+        return self.reply.value
 
     def start(self, rate, pull, player=None):
-        import io
-        import time
         self.stop()
-        self.player = player
-        data = player.samples[player.pos:]
-        bio = io.BytesIO()
-        with wave.open(bio, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(rate)
-            w.writeframes(data.tobytes())
-        self.buf = bio.getvalue()
+        self.rate = rate
+        # У waveaudio нет команды speed. DirectShow принимает позиции в миллисекундах.
+        driver = "waveaudio" if player.speed == 1 else "mpegvideo"
+        self._send(f'open "{player.path}" type {driver} alias {self.alias}')
+        self.opened = True
         try:
-            self.ws.PlaySound(self.buf, self.ws.SND_MEMORY | self.ws.SND_ASYNC | self.ws.SND_NODEFAULT)
-        except Exception as e:
-            self.buf = None
-            raise PlayerError(f"Windows не воспроизвёл звук: {e}") from e
-        self.t0, self.pos0 = time.monotonic(), player.pos
+            self._send(f"set {self.alias} time format milliseconds")
+            if player.speed != 1:
+                self._send(f"set {self.alias} speed {round(player.speed * 1000)}")
+            self._send(f"play {self.alias} from {round(player.pos * 1000 / rate)}")
+        except PlayerError:
+            self.stop()
+            raise
+
+    def seek(self, pos):
+        self._send(f"stop {self.alias}")
+        self._send(f"play {self.alias} from {round(pos * 1000 / self.rate)}")
 
     def current_pos(self):
-        import time
-        if self.t0 is None or self.player is None:
-            return None
-        return self.pos0 + int((time.monotonic() - self.t0) * self.player.rate)
+        return round(int(self._send(f"status {self.alias} position")) * self.rate / 1000)
 
     def stop(self):
-        if self.t0 is not None and self.player is not None:
-            pos = self.current_pos()
-            self.player.pos = min(pos, len(self.player.samples))
-        self.t0 = None
-        try:
-            self.ws.PlaySound(None, 0)
-        except Exception:
-            pass
-        self.buf = None
+        if self.opened:
+            self.winmm.mciSendStringW(f"close {self.alias}", None, 0, None)
+            self.opened = False
 
     def close(self):
         self.stop()
@@ -169,7 +167,47 @@ class WinsoundOut:
 
 def default_backends():
     """Сначала PortAudio (точная позиция), если не вышло — системный вывод Windows."""
-    return [PortAudioOut, WinsoundOut]
+    return [PortAudioOut, WindowsOut]
+
+
+class _Tempo:
+    """Меняем темп речи без изменения высоты голоса (WSOLA).
+    Каждые 20 мс склеиваем похожие участки волны; храним только стык и остаток блока."""
+
+    def __init__(self, rate, speed, origin):
+        self.speed, self.origin = speed, origin
+        self.hop = max(1, round(rate * .020))
+        self.fade = np.linspace(0, 1, max(1, round(rate * .010)), dtype=np.float32)
+        self.radius = round(rate * .007)
+        self.tail = None
+        self.offset = 0
+        self.ready = np.empty(0, dtype=np.int16)
+
+    def _grain(self, read, target):
+        overlap = len(self.fade)
+        radius = min(target, self.radius) if self.tail is not None else 0
+        length = self.hop + overlap + 2 * radius
+        data = read(target - radius, length).astype(np.float32)
+        if len(data) < length:
+            data = np.pad(data, (0, length - len(data)))
+        if self.tail is not None:
+            # Ищем максимум нормированной корреляции вблизи расчётного времени.
+            region = data[:2 * radius + overlap]
+            power = np.cumsum(np.r_[0., region * region], dtype=np.float64)
+            scores = np.correlate(region, self.tail) / np.sqrt(1 + power[overlap:] - power[:-overlap])
+            data = data[scores.argmax():]
+            data[:overlap] = self.tail * (1 - self.fade) + data[:overlap] * self.fade
+        self.tail = data[self.hop:self.hop + overlap]
+        return data[:self.hop].astype(np.int16)
+
+    def window(self, read, pos, size):
+        at = (pos - self.origin) / self.speed
+        self.ready = self.ready[int(at) - self.offset:]
+        self.offset = int(at)
+        while len(self.ready) < size:
+            target = round(self.origin + (self.offset + len(self.ready)) * self.speed)
+            self.ready = np.concatenate((self.ready, self._grain(read, target)))
+        return self.ready, at - self.offset
 
 
 class Player:
@@ -180,9 +218,13 @@ class Player:
         self.backend = None
         self.errors = []
         self.path = None
-        self.samples = np.zeros(0, dtype=np.int16)
+        self.frames = 0
+        self._block = np.empty(0, dtype=np.int16)
+        self._start = 0
         self.rate = 16000
         self.pos = 0
+        self.speed = 1.0
+        self._tempo = None
         self.playing = False
         self.lock = threading.Lock()
 
@@ -192,69 +234,120 @@ class Player:
         if self.path == path:
             return
         self.stop()
-        self.samples, self.rate = load_mono(path)
-        self.path, self.pos = path, 0
+        # При выборе позиции достаточно заголовка, даже для многочасовой записи.
+        with wave.open(str(path), "rb") as w:
+            if w.getsampwidth() != 2:
+                raise PlayerError(f"неподдерживаемый формат ({w.getsampwidth() * 8} бит)")
+            self.frames, self.rate = w.getnframes(), w.getframerate()
+        self.path = path
 
     @property
     def duration(self):
-        return len(self.samples) / self.rate if self.rate else 0.0
+        return self.frames / self.rate if self.rate else 0.0
 
     @property
     def position(self):
         cur = getattr(self.backend, "current_pos", None)
         if self.playing and cur is not None:
-            pos = cur()
-            if pos is not None:
-                if pos >= len(self.samples):
-                    self.playing = False
-                    pos = len(self.samples)
-                self.pos = pos
+            try:
+                self.pos = min(cur(), self.frames)
+            except PlayerError as e:
+                self.errors.append(str(e))
+                self.playing = False
+            if not self.playing or self.frames - self.pos <= self.rate / 1000:
+                if self.playing:
+                    self.pos = self.frames
+                self.playing = False
+                self.backend.stop()
         return self.pos / self.rate if self.rate else 0.0
 
     def seek(self, sec):
         with self.lock:
-            self.pos = int(max(0.0, min(sec, self.duration)) * self.rate)
+            self.pos = max(0, min(round(sec * self.rate), self.frames))
+            self._tempo = None
+        if self.playing and hasattr(self.backend, "seek"):
+            if self.pos == self.frames:
+                self.backend.stop()
+                self.playing = False
+            else:
+                self.backend.seek(self.pos)
+
+    def set_speed(self, speed):
+        if speed not in SPEEDS:
+            raise PlayerError("неподдерживаемая скорость")
+        if self.speed == speed:
+            return
+        restart = self.playing and isinstance(self.backend, WindowsOut)
+        if restart:
+            self.pause()
+        with self.lock:
+            self.speed = speed
+            self._tempo = None
+        if restart:
+            self.play()
+
+    def _read(self, start, frames):
+        """Небольшое окно моно вместо копии всей встречи. Между чтениями файл закрыт."""
+        size = min(frames, self.frames - start)
+        if size <= 0:
+            return self._block[:0]
+        offset = start - self._start
+        if offset < 0 or offset + size > len(self._block):
+            self._block, _ = load_mono(self.path, start, max(size, 2 * self.rate))
+            self._start, offset = start, 0
+            if len(self._block) < size:
+                raise PlayerError("запись обрывается раньше указанной длительности")
+        return self._block[offset:offset + size]
 
     def pull(self, frames):
         """Следующие frames отсчётов (байты) и есть ли продолжение. Вызывается из потока звука."""
-        with self.lock:
-            chunk = self.samples[self.pos:self.pos + frames]
-            self.pos += len(chunk)
-            more = self.pos < len(self.samples)
-            if not more:
-                self.playing = False
-        if len(chunk) < frames:
-            chunk = np.concatenate([chunk, np.zeros(frames - len(chunk), dtype=np.int16)])
-        return chunk.tobytes(), more
+        return self.pull_converted(frames, self.rate, 1)
+
+    def _render(self, frames, out_rate):
+        step = self.rate / out_rate
+        if self.speed == 1 and self.rate == out_rate and self.pos == int(self.pos):
+            return self._read(int(self.pos), frames)
+        need = int(np.ceil(frames * step)) + 2
+        if self.speed == 1:
+            data, fraction = self._read(int(self.pos), need), self.pos - int(self.pos)
+        else:
+            if self._tempo is None:
+                self._tempo = _Tempo(self.rate, self.speed, self.pos)
+            data, fraction = self._tempo.window(self._read, self.pos, need)
+        if not len(data):
+            return np.zeros(frames, dtype=np.int16)
+        x = fraction + np.arange(frames) * step
+        return np.interp(x, np.arange(len(data)), data, right=0).astype(np.int16)
 
     def pull_converted(self, frames, out_rate, channels):
         """Как pull, но для устройства с другой частотой и числом каналов (простая интерполяция)."""
-        if out_rate == self.rate:
-            data, more = self.pull(frames)
-            mono = np.frombuffer(data, dtype=np.int16)
-        else:
-            need = int(np.ceil(frames * self.rate / out_rate)) + 1
-            with self.lock:
-                chunk = self.samples[self.pos:self.pos + need]
-                self.pos += max(0, need - 1) if len(chunk) == need else len(chunk)
-                more = self.pos < len(self.samples)
-                if not more:
-                    self.playing = False
-            if len(chunk) < 2:
-                mono = np.zeros(frames, dtype=np.int16)
-            else:
-                x = np.linspace(0, len(chunk) - 1, frames)
-                mono = np.interp(x, np.arange(len(chunk)), chunk.astype(np.float32)).astype(np.int16)
+        with self.lock:
+            # Часы, перемотка и расшифровка всегда относятся к исходному WAV.
+            step = self.rate / out_rate * self.speed
+            take = min(frames, int(np.ceil((self.frames - self.pos) / step)))
+            try:
+                mono = self._render(take, out_rate) if take else np.empty(0, dtype=np.int16)
+                self.pos = min(self.frames, self.pos + take * step)
+                more = self.pos < self.frames
+            except (OSError, EOFError, ValueError, wave.Error, PlayerError) as e:
+                # Не выпускаем ошибку чтения файла из callback PortAudio.
+                self.errors.append(str(e))
+                mono, more = np.empty(0, dtype=np.int16), False
+            if not more:
+                self.playing = False
+        if len(mono) < frames:
+            mono = np.pad(mono, (0, frames - len(mono)))
         if channels > 1:
             mono = np.repeat(mono, channels)
         return mono.tobytes(), more
 
     # --- управление
     def play(self):
-        if self.path is None or not len(self.samples):
+        if self.path is None or not self.frames:
             raise PlayerError("нечего проигрывать")
-        if self.pos >= len(self.samples):
+        if self.pos >= self.frames:
             self.pos = 0
+            self._tempo = None
         self.playing = True
         if self.backend is not None:
             try:
@@ -283,6 +376,8 @@ class Player:
 
     def pause(self):
         if self.backend is not None:
+            if self.playing and hasattr(self.backend, "current_pos"):
+                self.position  # сохранить позицию Windows до закрытия файла
             self.backend.stop()
         self.playing = False
 
@@ -295,9 +390,11 @@ class Player:
     def stop(self):
         self.pause()
         self.pos = 0
+        self._tempo = None
+        self._block = np.empty(0, dtype=np.int16)
 
     def close(self):
-        self.pause()
+        self.stop()
         if self.backend is not None:
             self.backend.close()
             self.backend = None

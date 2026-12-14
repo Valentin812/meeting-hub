@@ -193,9 +193,15 @@ class GigaAM:
             stream = self.model.create_stream()
             stream.accept_waveform(RATE, x[a:b])
             self.model.decode_stream(stream)
-            text = polish(stream.result.text)
+            result = stream.result
+            text = polish(result.text)
             if text:
-                out.append({"start": round(a / RATE, 2), "end": round(b / RATE, 2), "text": text})
+                segment = {"start": round(a / RATE, 2), "end": round(b / RATE, 2), "text": text}
+                # Метки уже есть в ответе движка. Второй проход по звуку не нужен.
+                words = dictation_words(result, (b - a) / RATE)
+                if words and words[0].get("word"):
+                    segment["word_starts"] = [round(a / RATE + w["start"], 2) for w in words]
+                out.append(segment)
         return out
 
 
