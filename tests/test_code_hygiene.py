@@ -11,7 +11,8 @@ class Hygiene(unittest.TestCase):
         """Второе определение метода молча заменяет первое (так «проигрыватель» долго открывал Windows)."""
         problems = []
         for path in glob.glob(os.path.join(ROOT, "*.py")):
-            tree = ast.parse(open(path, encoding="utf-8").read())
+            with open(path, encoding="utf-8") as source:
+                tree = ast.parse(source.read())
             for node in ast.walk(tree):
                 if not isinstance(node, ast.ClassDef):
                     continue

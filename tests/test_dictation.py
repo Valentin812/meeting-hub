@@ -1,8 +1,11 @@
 import ast
 import os
+import queue
 import sys
+import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -73,14 +76,50 @@ class DictationTests(unittest.TestCase):
         time.sleep(0.7)
         samples = cap.stop()
         self.assertGreater(len(samples), 0.4 * dictation.RATE)
-        self.assertEqual(dictation.transcribe(Engine(), samples), "привет мир.")
+        self.assertEqual(dictation.Phrase().recognize(Engine(), samples, final=True), "привет мир.")
+
+    def test_microphone_open_error_finishes_capture_and_releases_backend(self):
+        backend = mock.Mock()
+        backend.open.side_effect = OSError("нет устройства")
+        cap = dictation.MicCapture(backend).start()
+        cap._thread.join(2)
+        self.assertTrue(cap.full)
+        with self.assertRaisesRegex(dictation.DictationError, "микрофон недоступен"):
+            cap.stop()
+        backend.close.assert_called_once()
+        backend.thread_exit.assert_called_once_with(backend.thread_enter.return_value)
 
     def test_silence_and_too_short(self):
         cap = dictation.MicCapture(Backend(0.0)).start()
         time.sleep(0.6)
-        with self.assertRaises(dictation.DictationError):
-            dictation.transcribe(Engine(), cap.stop())
-        self.assertEqual(dictation.transcribe(Engine(), np.zeros(100, dtype=np.float32)), "")
+        self.assertEqual(dictation.Phrase().recognize(Engine(), cap.stop(), final=True), "")
+        self.assertEqual(dictation.Phrase().recognize(Engine(), np.ones(100, dtype=np.float32), final=True), "")
+
+    def test_stop_keeps_inflight_block_and_portaudio_queue(self):
+        import recorder
+        src = recorder._PortAudioSource.__new__(recorder._PortAudioSource)
+        src.channels, src.rate, src.dev_rate = 2, 16000, 48000
+        src.q = queue.Queue()
+        src.stream = mock.Mock()
+        reading = threading.Event()
+        read = src.read
+
+        def finish_block(n):
+            reading.set()
+            cap._stop.wait(2)
+            return read(n)
+
+        src.read = finish_block
+        for value in (0.25, 0.5, 0.75):
+            src.q.put(np.full(2400 * 2, value, dtype=np.float32).tobytes())
+        backend = mock.Mock()
+        backend.open.return_value = src
+        cap = dictation.MicCapture(backend)
+        cap.start()
+        self.assertTrue(reading.wait(2))
+        np.testing.assert_array_equal(cap.stop(), np.repeat([0.25, 0.5, 0.75], 800))
+        src.stream.close.assert_called_once()
+        backend.close.assert_called_once()
 
     def test_pause_hit_and_take(self):
         cap = dictation.MicCapture(Backend(0.3))
@@ -90,7 +129,7 @@ class DictationTests(unittest.TestCase):
         self.assertFalse(cap.pause_hit())
         cap.levels = [0.0] * 30                       # речи не было
         self.assertFalse(cap.pause_hit())
-        cap.levels = [0.2] * 3 + [0.0] * 20           # речи меньше 0.4 с — ещё не фраза
+        cap.levels = [0.2] + [0.0] * 20               # одиночный короткий щелчок
         self.assertFalse(cap.pause_hit())
         cap.chunks = [np.full(1600, 0.2, np.float32), np.full(1600, 0.1, np.float32)]
         cap.levels = [0.2, 0.1]
@@ -106,6 +145,17 @@ class DictationTests(unittest.TestCase):
         self.assertAlmostEqual(live.levels[0], 0.3, places=5)
         self.assertFalse(live.pause_hit())            # речь только что была — паузы нет
         live.stop()
+
+    def test_portaudio_pause_uses_actual_frames_and_short_quiet_speech(self):
+        cap = dictation.MicCapture(None)
+        cap.levels = [0.0015] * 6 + [0.0] * 13  # 300 мс слова, 650 мс паузы
+        cap.chunks = [np.full(800, level, np.float32) for level in cap.levels]
+        self.assertTrue(cap.has_speech)
+        self.assertIsNone(cap.take_paused())
+        cap.levels.extend([0.0] * 11)
+        cap.chunks.extend([np.zeros(800, np.float32)] * 11)
+        self.assertEqual(len(cap.take_paused()), 30 * 800)
+        self.assertFalse(cap.has_speech)
 
     def test_live_plan_update_and_peek(self):
         # Допечатать хвост — ничего не стирать
@@ -128,67 +178,247 @@ class DictationTests(unittest.TestCase):
         self.assertEqual(len(cap.take()), 1600)
         self.assertFalse(cap.has_speech)                  # после take уровней нет
 
-    def test_live_target(self):
-        self.assertEqual(dictation.live_target([]), "")
-        # Один растущий сегмент: печатаем всё, кроме последних двух слов, точку polish убираем
-        self.assertEqual(dictation.live_target([{"text": "раз два три четыре."}]), "раз два")
-        # Сегмент из двух слов целиком в хвосте — печатать пока нечего
-        self.assertEqual(dictation.live_target([{"text": "раз два."}]), "")
-        # Законченный сегмент + растущий
-        self.assertEqual(
-            dictation.live_target([{"text": "Первое предложение."},
-                                   {"text": "второе ещё не кончилось слово."}]),
-            "Первое предложение. второе ещё не")
+    def test_live_shows_short_answers_and_empty_final_keeps_preview(self):
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [[{"text": "да"}], [{"text": "да конечно"}], []]
+        samples = np.full(dictation.RATE, 0.0015, dtype=np.float32)
+        phrase = dictation.Phrase()
+        self.assertEqual(phrase.recognize(engine, samples[:5000]), "Да")
+        self.assertEqual(phrase.recognize(engine, samples), "Да конечно")
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "Да конечно.")
 
-    def test_live_incremental_helpers(self):
-        self.assertEqual(dictation.join_live("", "привет"), "привет")
-        self.assertEqual(dictation.join_live("привет", ""), "привет")
-        self.assertEqual(dictation.join_live("привет", "мир"), "привет мир")
-        self.assertEqual(dictation.join_live("привет ", "мир"), "привет мир")
-        segs = [{"text": "раз.", "end": 2.0}, {"text": "два три четыре.", "end": 5.0}]
-        self.assertEqual(dictation.next_live_from(0, segs), 2 * dictation.RATE)
-        self.assertEqual(dictation.next_live_from(123, segs), 123 + 2 * dictation.RATE)
-        self.assertEqual(dictation.next_live_from(7, [{"text": "один.", "end": 1.0}]), 7)
-        self.assertEqual(dictation.next_live_from(7, []), 7)
+    def test_partial_final_keeps_previously_recognized_words(self):
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        for shorter in ("первое", "второе слово"):
+            engine = mock.Mock()
+            engine.transcribe.side_effect = [[{"text": "первое второе слово"}], [{"text": shorter}]]
+            phrase = dictation.Phrase()
+            phrase.recognize(engine, samples)
+            self.assertEqual(phrase.recognize(engine, samples, final=True), "первое второе слово")
 
-    def test_paste_restore_modes(self):
-        """restore=False не трогает буфер после вставки (сессия вернёт его сама, один раз в конце)."""
-        class FakeRoot:
-            def __init__(self):
-                self.clip, self.after_calls = "прежний текст", []
+    def test_final_preserves_quiet_consonant_before_pause(self):
+        speech = np.repeat(np.array([0.01, 0.00015], np.float32), [4900, 1800])
+        engine = mock.Mock()
+        engine.transcribe.return_value = [{"text": "нет"}]
+        phrase = dictation.Phrase()
+        phrase.recognize(engine, np.pad(speech, (0, 16000)), final=True)
+        sent = engine.transcribe.call_args.args[0]
+        np.testing.assert_array_equal(sent[:len(speech)], speech)
+        self.assertLess(len(sent), len(speech) + 8000)
 
-            def clipboard_get(self):
-                return self.clip
+    def test_short_answer_after_silence_stays_in_one_window(self):
+        engine = mock.Mock(name="model")
+        engine.name = "gigaam"
+        engine.transcribe.return_value = [{"text": "нет", "start": .4, "end": .88, "word": True}]
+        word = np.full(7680, .002, np.float32)
+        samples = np.pad(word, (round(7.7 * dictation.RATE), 0))
+        phrase = dictation.Phrase()
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "Нет.")
+        engine.transcribe.assert_called_once()
+        piece = engine.transcribe.call_args.args[0]
+        np.testing.assert_array_equal(piece[piece > 0], word)
+        self.assertLess(len(piece), 2 * dictation.RATE)
 
-            def clipboard_clear(self):
-                self.clip = ""
+    def test_first_syllable_survives_empty_window_with_background_noise(self):
+        samples = np.full(9 * dictation.RATE, .0001, np.float32)
+        samples[0] = .002  # щелчок при открытии микрофона
+        samples[round(7.7 * dictation.RATE):round(8.2 * dictation.RATE)] = .01
+        for partial in ([], [{"text": "не", "start": 7.8, "end": 7.95, "word": True}]):
+            engine = mock.Mock()
+            engine.name = "gigaam"
+            engine.transcribe.side_effect = [partial, [{"text": "нет", "start": .8, "end": 1.2, "word": True}]]
+            phrase = dictation.Phrase()
+            self.assertEqual(phrase.recognize(engine, samples, final=True), "Нет.")
+            last = engine.transcribe.call_args.args[0]
+            self.assertEqual(np.count_nonzero(last > .005), dictation.RATE // 2)
 
-            def clipboard_append(self, text):
-                self.clip += text
+    def test_changing_word_waits_for_context_before_commit(self):
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [
+            [{"text": word, "start": .1, "end": .6, "word": True}]
+            for word in ("самый", "самые", "самое")]
+        phrase = dictation.Phrase()
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        for n in (10000, 20800):
+            self.assertEqual(phrase.recognize(engine, samples[:n], stable_only=True), "")
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "Самое.")
 
-            def update(self):
-                pass
+    def test_append_only_field_gets_words_while_speaking_and_keeps_correction(self):
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [
+            [{"text": "сегодня", "start": .1, "end": .6, "word": True}],
+            [{"text": "сегодня", "start": .1, "end": .6, "word": True},
+             {"text": "встреч", "start": .7, "end": 1.1, "word": True}],
+            [{"text": "сегодня", "start": .1, "end": .6, "word": True},
+             {"text": "встреча", "start": .7, "end": 1.2, "word": True},
+             {"text": "здесь", "start": 1.3, "end": 1.8, "word": True}]]
+        phrase = dictation.Phrase()
+        self.assertEqual(phrase.recognize(engine, samples[:11200], stable_only=True), "")
+        first = phrase.recognize(engine, samples[:19200], stable_only=True)
+        self.assertEqual(first, "Сегодня")
+        text = phrase.recognize(engine, samples, final=True, stable_only=True)
+        self.assertEqual(dictation.plan_update(first, text), (0, " встреча здесь."))
 
-            def after(self, ms, fn):
-                self.after_calls.append((ms, fn))
+    def test_long_speech_overlaps_without_missing_or_repeating_words(self):
+        step = dictation.RATE // 2
+        samples = np.repeat(np.arange(1, 115, dtype=np.float32), step)
+        engine = mock.Mock()
+        lengths = []
 
-        real = dictation.supported
-        dictation.supported = lambda: False        # без настоящих Ctrl+V в чужие окна
-        try:
-            root = FakeRoot()
-            dictation.paste(root, "фраза один")
-            self.assertEqual(root.clip, "фраза один")
-            self.assertEqual(len(root.after_calls), 1)      # возврат прежнего запланирован
-            root.after_calls[0][1]()
-            self.assertEqual(root.clip, "прежний текст")
+        def decode(piece, language):
+            lengths.append(len(piece) / dictation.RATE)
+            self.assertIsNone(language)
+            return [{"text": "да" if i in (5, 6, 7) else str(int(i)), "word": True,
+                     "start": j / 2, "end": (j + 1) / 2} for j, i in enumerate(piece[::step]) if i]
 
-            root2 = FakeRoot()
-            dictation.paste(root2, "фраза один", restore=False)
-            dictation.paste(root2, "фраза два", restore=False)
-            self.assertEqual(root2.clip, "фраза два")       # вторая вставка заменяет первую в буфере
-            self.assertEqual(root2.after_calls, [])         # и ничего не восстанавливает по таймеру
-        finally:
-            dictation.supported = real
+        engine.transcribe.side_effect = decode
+        phrase = dictation.Phrase()
+        for n in (9, 13, 17, 26, 42, 87, 111):
+            live = phrase.recognize(engine, samples[:n * step], None)
+            self.assertEqual(len(live.split()), n)
+        result = phrase.recognize(engine, samples, None, final=True)
+        self.assertEqual(result.split(), ["да" if i in (5, 6, 7) else str(i) for i in range(1, 115)])
+        self.assertLessEqual(max(lengths), dictation.WINDOW_SEC + 0.2)
+        self.assertLess(lengths[-1], 5)
+
+    def test_leading_word_from_previous_window_is_not_lost(self):
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [
+            [{"text": "срочно", "start": 0.1, "end": 0.8, "word": True},
+             {"text": "на", "start": 0.9, "end": 1.1, "word": True}],
+            [{"text": "завтра", "start": 1.0, "end": 1.65, "word": True}]]
+        phrase = dictation.Phrase()
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        # Подтверждено «срочно» до 0,8 с. Новое окно начнётся с 0,2 с,
+        # «завтра» в нём начинается на 1,0 с (1,2 с в исходной записи).
+        self.assertEqual(phrase.recognize(engine, samples[:27200], stable_only=True), "Срочно")
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "Срочно на завтра.")
+
+    def test_drifting_short_preposition_is_not_repeated_but_real_repeat_survives(self):
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [
+            [{"text": "на", "start": .72, "end": .84, "word": True}],
+            [{"text": "на", "start": .72, "end": .84, "word": True},
+             {"text": "на", "start": .96, "end": 1.08, "word": True}],
+            [{"text": "на", "start": .56, "end": .68, "word": True},  # .80–.92 в исходной фразе
+             {"text": "на", "start": .76, "end": .88, "word": True},
+             {"text": "завтра", "start": 1.0, "end": 1.5, "word": True}]]
+        phrase = dictation.Phrase()
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        phrase.recognize(engine, samples[:16000], stable_only=True)
+        self.assertEqual(phrase.recognize(engine, samples[:20800], stable_only=True), "На")
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "На на завтра.")
+
+    def test_unconfirmed_short_word_can_shift_by_a_few_frames(self):
+        engine = mock.Mock()
+        engine.name = "gigaam"
+        engine.transcribe.side_effect = [
+            [{"text": "на", "start": .72, "end": .8, "word": True},
+             {"text": "лишнее", "start": .88, "end": .88, "word": True}],
+            [{"text": "на", "start": .8, "end": .92, "word": True},
+             {"text": "экране", "start": 1.0, "end": 1.48, "word": True}]]
+        phrase = dictation.Phrase()
+        samples = np.full(dictation.RATE * 2, .01, np.float32)
+        self.assertEqual(phrase.recognize(engine, samples[:14400]), "На")
+        self.assertEqual(phrase.recognize(engine, samples, final=True), "На экране.")
+
+    def test_input_target_never_changes_clipboard_or_types_into_another_field(self):
+        root = mock.Mock()
+        with mock.patch.object(dictation, "_focus", return_value=(1, 2, "web", (1, 4, 5))) as focus, \
+                mock.patch.object(dictation, "supported", return_value=False), \
+                mock.patch.object(dictation, "modifiers_down", return_value=False), \
+                mock.patch.object(dictation, "_send_unicode") as send:
+            target = dictation.InputTarget()
+            target.replace(root, 0, "привет")
+            root.after.call_args.args[1]()
+            with self.assertRaises(dictation.DictationError):
+                target.replace(root, 6, "мир")
+            for other in (None, (2, 2, "web", None), (1, 3, "web", None), (1, 2, "web", (1, 6, 7))):
+                focus.return_value = other
+                with self.assertRaises(dictation.DictationError):
+                    target.replace(root, 0, " мир")
+            send.assert_called_once_with("привет")
+            root.clipboard_clear.assert_not_called()
+            root.clipboard_append.assert_not_called()
+
+    def test_fast_web_inserts_only_accept_last_caret_and_notice_focus_loss(self):
+        root = mock.Mock()
+        field = (1, 2, "web", (1, 4, 5))
+        with mock.patch.object(dictation, "_focus", return_value=field) as focus, \
+                mock.patch.object(dictation, "supported", return_value=False), \
+                mock.patch.object(dictation, "_send_unicode") as send:
+            target = dictation.InputTarget()
+            target.replace(root, 0, "первая")
+            target.replace(root, 0, " вторая")
+            root.after.call_args_list[0].args[1]()
+            focus.return_value = (1, 2, "web", (1, 60, 5))
+            self.assertFalse(target.moved())
+            focus.return_value = None
+            root.after.call_args_list[1].args[1]()
+            focus.return_value = field
+            with self.assertRaises(dictation.DictationError):
+                target.replace(root, 0, " третья")
+            self.assertEqual(send.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "стандартное поле Windows")
+    def test_native_edit_only_modifies_own_field_and_checks_caret(self):
+        import ctypes
+        from ctypes import wintypes as w
+        user = ctypes.windll.user32
+        user.CreateWindowExW.restype = w.HWND
+        # Невидимое поле в этом же процессе. Системные клавиши не посылаются.
+        hwnd = user.CreateWindowExW(0, "Edit", "", 0x80000080, 0, 0, 500, 20, None, None, None, None)
+        self.assertTrue(hwnd)
+        self.addCleanup(user.DestroyWindow, w.HWND(hwnd))
+        with mock.patch.object(dictation, "_focus", return_value=(hwnd, hwnd, "edit", None)):
+            target = dictation.InputTarget()
+            target.replace(None, 0, "красная книга")
+            target.replace(None, 5, "машина")
+            user.SendMessageW(w.HWND(hwnd), 0xB1, 2, 2)
+            with self.assertRaises(dictation.DictationError):
+                target.replace(None, 2, "ша")
+            buf = ctypes.create_unicode_buffer(256)
+            user.GetWindowTextW(w.HWND(hwnd), buf, len(buf))
+            self.assertEqual(buf.value, "красная машина")
+
+    @unittest.skipUnless(os.name == "nt", "стандартное поле Windows")
+    def test_native_edit_replaces_utf16_tail_and_reports_truncated_input(self):
+        import ctypes
+        from ctypes import wintypes as w
+        user = ctypes.windll.user32
+        user.CreateWindowExW.restype = w.HWND
+        hwnd = user.CreateWindowExW(0, "Edit", "", 0x80000080, 0, 0, 500, 20, None, None, None, None)
+        self.assertTrue(hwnd)
+        self.addCleanup(user.DestroyWindow, w.HWND(hwnd))
+        with mock.patch.object(dictation, "_focus", return_value=(hwnd, hwnd, "edit", None)):
+            target = dictation.InputTarget()
+            target.replace(None, 0, "Рейс 🛫")
+            target.replace(None, *dictation.plan_update("Рейс 🛫", "Рейс завтра"))
+            buf = ctypes.create_unicode_buffer(256)
+            user.GetWindowTextW(w.HWND(hwnd), buf, len(buf))
+            self.assertEqual(buf.value, "Рейс завтра")
+            user.SendMessageW(w.HWND(hwnd), 0xC5, 14, 0)  # EM_SETLIMITTEXT
+            with self.assertRaisesRegex(dictation.DictationError, "не весь текст"):
+                target.replace(None, 0, " в десять утра")
+
+    @unittest.skipUnless(os.name == "nt", "Win32")
+    def test_windows_partial_delivery_is_an_error(self):
+        import ctypes
+
+        def limited(count, events, size):
+            units = [v.payload.keyboard.scan for v in events if v.payload.keyboard.flags == 4]
+            self.assertEqual(units, [ord(c) for c in "Да"])
+            return count - 2
+
+        with mock.patch.object(ctypes.windll.user32, "SendInput", side_effect=limited):
+            with self.assertRaisesRegex(dictation.DictationError, "не приняла весь текст"):
+                dictation._send_unicode("Да")
 
     def test_start_dictation_shows_one_small_notification(self):
         """При включении диктовки — одно маленькое уведомление, без дубля у значка у часов."""

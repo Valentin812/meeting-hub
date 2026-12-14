@@ -6,7 +6,6 @@
 """
 import csv
 import json
-import os
 import re
 import threading
 import tkinter as tk
@@ -17,7 +16,6 @@ from tkinter import ttk, filedialog, messagebox
 import appmute
 import daily
 import dictation
-import gigachat
 import recorder as rec_mod
 import importer
 import privacy
@@ -407,12 +405,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if not self.detail.winfo_ismapped():
             self.detail.pack(fill="both", expand=True)
         wav = Path(wav)
-        meta = read_json(wav.with_suffix(".json")) or {}
+        meta = privacy.read_meta(wav)
         item = {"path": wav, **meta}
         state, key = self.meeting_state(item)
         summary_mtime = self._mtime(self.summary_path(wav))
         tr_mtime = self._mtime(tr_mod.output_paths(wav)[1])
-        signature = (str(wav), state, summary_mtime, tr_mtime)
+        signature = (str(wav), state, summary_mtime, tr_mtime, self._mtime(wav.with_suffix(".json")))
         if not force and signature == getattr(self, "_shown", None):
             return
         self._shown = signature
@@ -426,8 +424,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             parts.append("аудио удалено")
         closed = self.is_confidential(wav)
         self.conf_btn.config(text="🔓 Снять «Конфиденциально»" if closed else "🔒 Конфиденциально")
-        if closed:
+        if meta.get("metadata_error"):
+            parts.append("🔒 Описание не читается: только локальная обработка")
+        elif closed:
             parts.append("🔒 Конфиденциально: только локальная обработка")
+        if meta.get("status") == "partial":
+            parts.append("Запись с пропусками: " + "; ".join(meta.get("errors", [])))
+        elif meta.get("status") == "failed":
+            parts.append("Не получен звук")
         sent = self.cloud_log.services_for(stem)
         if sent:
             parts.append("☁ обработано в облаке: " + ", ".join(sent))
@@ -931,7 +935,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if not wav:
             return
         wav = Path(wav)
-        meta = read_json(wav.with_suffix(".json")) or {}
+        meta = privacy.read_meta(wav)
         win = tk.Toplevel(self.root)
         win.title("Название и описание")
         win.transient(self.root)
@@ -955,8 +959,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 fields["title_by_user"], fields["title_auto"] = True, False        # своё название ИИ не трогает
             if fields["description"] != (meta.get("description") or "").strip():
                 fields["description_by_user"], fields["description_auto"] = True, False
+            try:
+                importer.write_meta(wav, fields)
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Описание встречи", f"Не удалось сохранить описание: {e}", parent=win)
+                return
             win.destroy()
-            importer.write_meta(wav, fields)
             for ext in (".protocol.html", ".protocol.docx"):
                 if wav.with_name(wav.stem + ext).exists():
                     self.make_protocol(wav)
@@ -988,7 +996,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if st == ENDING:
             return "Встреча закончилась?", "busy"
         if st == IN_MEETING:
-            return "Идёт встреча", "meet"
+            return "Встреча · запись не идёт", "busy"
         if not self.auto_detect.get():
             return "Автообнаружение выключено", "off"
         return "Жду встречу", "ok"
@@ -1063,6 +1071,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self.sysmute_btn.pack_forget()
                 self.confrec_btn.pack_forget()
             sub = self.last_event_text or ""
+            if self.detector.in_meeting and getattr(self.detector, "active_reason", ""):
+                sub = " · ".join(filter(None, (self.detector.active_reason, sub)))
             levels = self.recording_levels_text()
             if levels:
                 sub = levels + ("   ·   " + sub if sub else "")
@@ -1227,10 +1237,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         d_auto = tk.BooleanVar(value=bool(s.get("dictation_auto_phrases", True)))
         ttk.Checkbutton(p, text="Писать по ходу речи: текст появляется в поле во время диктовки, без ИИ-обработки",
                         variable=d_auto).pack(anchor="w", padx=(28, 0))
-        hint(p, "Нажмите «Записать сочетание» и нажмите нужные клавиши — программа сама их определит и проверит, "
-                "не заняты ли они другой программой. Потом в любой программе: сочетание — говорите, текст появляется "
-                "по ходу речи; сочетание ещё раз — закончить раньше. В этом режиме обработка ИИ не применяется — "
-                "ради скорости; нужен ИИ — снимите галочку выше. Распознаётся на этом компьютере.")
+        hint(p, "Поставьте курсор в поле, нажмите сочетание и дождитесь «Говорите». Нажмите ещё раз, чтобы закончить. "
+                "Пока видно «Дописываю…», оставьте курсор на месте. Для обработки ИИ снимите галочку выше. "
+                "Если ввод прервался, выберите "
+                "«Скопировать последнюю диктовку» в меню значка у часов.")
         row = ttk.Frame(p); row.pack(anchor="w", pady=(6, 0))
         ttk.Label(row, text="Оформление").pack(side="left")
         theme_var = tk.StringVar(value=dict((v, k) for k, v in self.THEMES).get(s.get("theme", "system"),
@@ -1258,11 +1268,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             "Программа покажет, слышны ли вы и собеседники.")).pack(anchor="w")
         self.test_btn = ttk.Button(p, text="Проверить запись", style="Accent.TButton", command=self.test_recording)
         self.test_btn.pack(anchor="w", pady=(8, 16))
-        a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", True)))
-        ttk.Checkbutton(p, text="Включать мой микрофон в записи, когда я начинаю говорить", variable=a_mic).pack(
+        a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", False)))
+        ttk.Checkbutton(p, text="Включать микрофон в записи при громком звуке", variable=a_mic).pack(
             anchor="w")
-        hint(p, "Если вы выключили микрофон в записи (значок у часов), а потом включили его во встрече и заговорили, "
-                "запись снова будет слышать ваш голос. Без галочки программа только спросит.")
+        hint(p, "Срабатывает и на шум. Чтобы микрофон оставался выключенным независимо от этой настройки, "
+                "в меню значка у часов выберите «Выключить микрофон в записи до ручного включения».")
         q_meet = tk.BooleanVar(value=bool(s.get("quiet_during_meeting", True)))
         ttk.Checkbutton(p, text="Во время встречи не показывать всплывающие окна и уведомления", variable=q_meet).pack(
             anchor="w")
@@ -1459,6 +1469,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Combobox(row, textvariable=keep, values=[k for k, _ in self.KEEP_CHOICES], state="readonly",
                      width=12).pack(side="left", padx=10)
         used = daily.folder_size(self.rec_folder, "*.wav") / (1024 ** 3)
+        try:
+            minutes = int(rec_mod.minutes_available(self.rec_folder, self.recorder.elapsed() if self.recorder else 0))
+            hint(p, f"С учётом временных файлов места ещё примерно на {minutes // 60} ч {minutes % 60} мин записи.")
+        except OSError:
+            pass
         ttk.Label(p, style="Small.TLabel", wraplength=560, justify="left", text=(
             "Удаляется только аудио старше срока и только с готовой расшифровкой; тексты, итоги и протоколы "
             f"хранятся всегда. Час записи — около 220 МБ. Сейчас аудио занимает {used:.1f} ГБ.")
@@ -1524,8 +1539,6 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                      dictation_auto_phrases=bool(d_auto.get()),
                      dictation_mode=next((k for k, v in dictation.MODES.items() if v == d_mode.get()),
                                          dictation.DEFAULT_MODE))
-            if dict_changed:
-                self.setup_dictation()
             new_theme = dict(self.THEMES)[theme_var.get()]
             s.update(close_to_tray=bool(tray_var.get()), check_updates=bool(upd.get()),
                      keep_audio_days=dict(self.KEEP_CHOICES)[keep.get()], whisper_model=model.get(), asr_engine=engines[engine.get()],
@@ -1546,6 +1559,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self.apply_theme(new_theme)
                 theme_changed = False
             self.save_settings()
+            if dict_changed:
+                self.setup_dictation()
+            elif d_on.get() and old[:3] != (model.get(), lang.get(), engines[engine.get()]):
+                self._warm_dictation_engine()
             if hasattr(self, "_apply_quiet_mode"):
                 self._apply_quiet_mode()      # галочка могла включиться/выключиться прямо во время встречи
             tq = getattr(self, "tq", None)

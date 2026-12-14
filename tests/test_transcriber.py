@@ -5,11 +5,12 @@ import os
 import shutil
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -51,6 +52,26 @@ class Base(unittest.TestCase):
 
 
 class Pure(Base):
+    def test_whisper_returns_word_times_only_for_dictation(self):
+        samples = np.full(16000, .0015, dtype=np.float32)
+        words = [SimpleNamespace(word=" Да,", start=.1, end=.3), SimpleNamespace(word=" да.", start=.45, end=.7)]
+        segment = SimpleNamespace(text=" Да, да.", start=0, end=.9, words=words)
+        engine = tr.LocalWhisper(self.dir, dictating=True)
+        engine.model = mock.Mock()
+        engine.model.transcribe.return_value = ([segment], None)
+        result = engine.transcribe(samples, language=None)
+        self.assertEqual([(s["text"], s["start"], s["end"]) for s in result],
+                         [("Да,", .1, .3), ("да.", .45, .7)])
+        self.assertTrue(all(s["word"] for s in result))
+        opts = engine.model.transcribe.call_args.kwargs
+        self.assertTrue(opts["word_timestamps"])
+        self.assertFalse(opts["vad_filter"])
+        self.assertIsNone(opts["language"])
+        meeting = tr.LocalWhisper(self.dir)
+        meeting.model = engine.model
+        self.assertEqual(meeting.transcribe(samples), [{"text": "Да, да.", "start": 0., "end": .9}])
+        self.assertTrue(meeting.model.transcribe.call_args.kwargs["vad_filter"])
+
     def test_merge_orders_and_glues(self):
         mine = [{"start": 0, "end": 1, "text": "а"}, {"start": 1.5, "end": 2, "text": "б"}]
         theirs = [{"start": 0.5, "end": 1.2, "text": "в"}]
@@ -146,15 +167,14 @@ class Queue(Base):
 
     def test_pause_blocks_start_until_resume(self):
         q = tr.TranscriptionQueue(Fake)
+        self.addCleanup(q.close)
         q.set_paused(True)
         w = self.wav()
         q.add(w)
-        time.sleep(1.2)
-        self.assertEqual(q.status[str(w)]["state"], "paused")
+        self.wait(q, w, ("paused",))
         self.assertFalse(tr.has_transcript(w))
         q.set_paused(False)
         self.wait(q, w, ("done",))
-        q.close()
 
     def test_cancel_current(self):
         q = tr.TranscriptionQueue(Fake)

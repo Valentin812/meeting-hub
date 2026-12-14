@@ -41,7 +41,7 @@ def enable(backup, reg=None):
     try:
         with reg.OpenKey(reg.HKEY_CURRENT_USER, KEY) as key:
             prev, kind = reg.QueryValueEx(key, VALUE)
-    except OSError:
+    except FileNotFoundError:
         prev, kind = None, reg.REG_DWORD
     if prev == 0:
         return 0
@@ -53,6 +53,7 @@ def enable(backup, reg=None):
         with reg.OpenKey(reg.HKEY_CURRENT_USER, KEY, 0, reg.KEY_SET_VALUE) as key:
             reg.SetValueEx(key, VALUE, 0, reg.REG_DWORD, 0)
     except OSError:
+        backup.unlink(missing_ok=True)
         return 0
     return 1
 
@@ -65,17 +66,26 @@ def restore(backup, reg=None):
     reg = _winreg(reg)
     try:
         prev, kind = json.loads(backup.read_text(encoding="utf-8"))
+        if not isinstance(kind, int) or prev is not None and not isinstance(prev, int):
+            return 0
     except (OSError, ValueError, TypeError):
-        prev, kind = 1, reg.REG_DWORD
+        return 0
     try:
         with reg.OpenKey(reg.HKEY_CURRENT_USER, KEY, 0, reg.KEY_SET_VALUE) as key:
             if prev is None:
                 try:
                     reg.DeleteValue(key, VALUE)
-                except OSError:
+                except FileNotFoundError:
                     pass
             else:
                 reg.SetValueEx(key, VALUE, 0, kind, prev)
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, KEY) as key:
+            try:
+                if reg.QueryValueEx(key, VALUE) != (prev, kind):
+                    return 0
+            except FileNotFoundError:
+                if prev is not None:
+                    return 0
     except OSError:
         return 0
     try:

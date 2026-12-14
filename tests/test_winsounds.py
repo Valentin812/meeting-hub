@@ -58,6 +58,25 @@ EVENTS = {
 
 
 class WinSoundsTests(unittest.TestCase):
+    def test_retry_restores_only_remaining_events(self):
+        reg = FakeReg(EVENTS)
+        with tempfile.TemporaryDirectory() as d:
+            backup = Path(d) / "backup.json"
+            winsounds.mute(backup, reg)
+            first, second = list(EVENTS)[:2]
+            reg.values.pop(first)
+            self.assertEqual(winsounds.restore(backup, reg), 2)
+            self.assertTrue(backup.exists())
+            reg.values[second] = ("новый.wav", 1)
+            reg.values[first] = ("", 1)
+            self.assertEqual(winsounds.restore(backup, reg), 1)
+            self.assertEqual(reg.values[second], ("новый.wav", 1))
+            self.assertEqual(reg.values[first], EVENTS[first])
+            self.assertFalse(backup.exists())
+            backup.write_text("[", encoding="utf-8")
+            self.assertEqual(winsounds.restore(backup, reg), 0)
+            self.assertTrue(backup.exists())
+
     def test_mute_and_restore(self):
         reg = FakeReg(EVENTS)
         with tempfile.TemporaryDirectory() as d:

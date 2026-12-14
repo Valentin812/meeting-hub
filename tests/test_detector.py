@@ -177,6 +177,18 @@ class Scenario5Silence(unittest.TestCase):
 
 
 class Scenario6End(unittest.TestCase):
+    def test_idle_teams_chat_or_google_home_does_not_keep_meet_alive(self):
+        for window in (("Chat | Microsoft Teams", "ms-teams.exe"),
+                       ("Google Meet - Google Chrome", "chrome.exe"),
+                       ("Microsoft Teams - Google Chrome", "chrome.exe")):
+            s = in_meeting()
+            self.assertEqual(s.run(45, [window], set()), IDLE)
+
+    def test_service_name_in_meeting_topic_is_not_an_ai_tab(self):
+        s = Sim()
+        win = ("Meet - ChatGPT demo - Google Chrome", "chrome.exe")
+        self.assertEqual(s.run(9, [win], {"chrome.exe"}), IN_MEETING)
+
     def test_leaving_meeting_asks_then_ends_after_30s(self):
         s = in_meeting()
         s.run(END_GRACE_SEC + 1, windows=[YOUTUBE], mic=set())

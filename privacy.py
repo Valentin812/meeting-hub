@@ -33,9 +33,15 @@ def is_confidential(meta, words=()):
 
 def read_meta(wav):
     try:
-        return json.loads(Path(wav).with_suffix(".json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(Path(wav).with_suffix(".json").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("confidential", False), bool):
+            return data
+    except FileNotFoundError:  # старые записи без описания
         return {}
+    except (OSError, ValueError):
+        pass
+    # Неизвестно, стояла ли отметка. Автопереименование не должно затирать такой файл.
+    return {"confidential": True, "metadata_error": True}
 
 
 def wav_confidential(wav, words=()):
@@ -52,13 +58,9 @@ def confidential_stems(folder, words=()):
     out = set()
     for p in Path(folder).glob("*.json"):
         name = p.name
-        if name.endswith((".summary.json", ".transcript.json")) or "." in name[:-5]:
+        if name.endswith((".summary.json", ".transcript.json", ".speakers.json")):
             continue
-        try:
-            meta = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(meta, dict) and is_confidential(meta, words):
+        if wav_confidential(p, words):
             out.add(name[:-5])
     return out
 

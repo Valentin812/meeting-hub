@@ -83,6 +83,22 @@ class RouterTests(unittest.TestCase):
 
 
 class FlagTests(unittest.TestCase):
+    def test_bad_metadata_keeps_meeting_local_and_intact(self):
+        import importer
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "call.wav"
+            meta = wav.with_suffix(".json")
+            for content in ('{"confidential": tr', '[]', 'null'):
+                meta.write_text(content, encoding="utf-8")
+                self.assertTrue(privacy.wav_confidential(wav))
+                self.assertEqual(privacy.confidential_stems(d), {"call"})
+                with self.assertRaises(ValueError):
+                    importer.auto_name(wav, {"title": "Новая тема"})
+                self.assertEqual(meta.read_text(encoding="utf-8"), content)
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError()):
+                self.assertTrue(privacy.wav_confidential(wav))
+            self.assertFalse(privacy.wav_confidential(Path(d) / "legacy.wav"))
+
     def test_flags_and_words(self):
         words = privacy.parse_words("Банк, договор")
         self.assertTrue(privacy.is_confidential({"title": "Встреча с банком"}, words))

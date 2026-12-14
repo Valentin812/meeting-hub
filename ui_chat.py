@@ -56,7 +56,8 @@ class ChatUI:
     # ---- журнал
     def _chat_key(self):
         sel = getattr(self, "selected", None)
-        return str(sel) if sel is not None else ""
+        cloud = bool(sel and self.cloud_chat_on() and not self.is_confidential(sel))
+        return (str(sel) if sel is not None else "", cloud)
 
     def _chat_write(self, text, tag=None):
         self.chat_log.config(state="normal")
@@ -93,11 +94,7 @@ class ChatUI:
         if wav is None:
             return ""
         wav = Path(wav)
-        meta, result, text = {}, {}, ""
-        try:
-            meta = json.loads(wav.with_suffix(".json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
+        meta, result, text = privacy.read_meta(wav), {}, ""
         try:
             result = json.loads(self.summary_path(wav).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -149,7 +146,7 @@ class ChatUI:
                 answer = router.stream(
                     messages, lambda t: put((self._chat_piece, (key, t))), self.chat_cancel,
                     meeting=Path(wav).stem if wav else None,
-                    local_only=bool(wav) and self.is_confidential(wav))
+                    local_only=not key[1] or self.is_confidential(wav))
                 if "запасной" in router.name:
                     put((self._chat_piece, (key, "\n(GigaChat недоступен — ответила локальная модель)")))
             except Exception as e:
@@ -237,8 +234,12 @@ class ChatUI:
             question = var.get().strip()
             if not question or state["busy"]:
                 return
-            skip = privacy.confidential_stems(self.rec_folder, self.privacy_words()) if self.cloud_chat_on() else ()
-            limit = chat.CLOUD_CONTEXT_CHARS if self.cloud_chat_on() else chat.MAX_CONTEXT_CHARS
+            cloud = self.cloud_chat_on()
+            skip = privacy.confidential_stems(self.rec_folder, self.privacy_words()) if cloud else set()
+            scope = (cloud, frozenset(skip))
+            if state.get("scope") != scope:
+                state.update(scope=scope, hist=[])  # прошлые ответы могли содержать закрытые встречи
+            limit = chat.CLOUD_CONTEXT_CHARS if cloud else chat.MAX_CONTEXT_CHARS
             context = chat.all_meetings_context(self.rec_folder, question, limit=limit, skip=skip)
             if not context.strip():
                 write("Подходящих итогов встреч не нашлось.\n", "hint")
@@ -259,7 +260,8 @@ class ChatUI:
                 try:
                     router = self.llm_router(model)
                     answer = router.stream(
-                        messages, lambda t: put((write, (t,))), cancel, meeting="все встречи")
+                        messages, lambda t: put((write, (t,))), cancel, meeting="все встречи",
+                        local_only=not cloud or bool(privacy.confidential_stems(self.rec_folder, self.privacy_words()) - skip))
                     if "запасной" in router.name:
                         put((write, ("\n(GigaChat недоступен — ответила локальная модель)",)))
                 except Exception as e:

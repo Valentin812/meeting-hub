@@ -100,18 +100,31 @@ def restore(backup, reg=None):
     try:
         saved = json.loads(backup.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        saved = []
-    back, failed = 0, 0
+        return 0
+    if not isinstance(saved, list) or not all(
+            isinstance(row, list) and len(row) == 3 and isinstance(row[0], str)
+            and row[0].startswith(ROOT + "\\") and row[0].endswith("\\.Current")
+            and isinstance(row[1], str) and isinstance(row[2], int) for row in saved):
+        return 0
+    back, failed = 0, []
     for path, value, kind in saved:
         try:
             with reg.OpenKey(reg.HKEY_CURRENT_USER, path, 0, reg.KEY_SET_VALUE) as key:
                 reg.SetValueEx(key, "", 0, kind, value)
-                back += 1
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, path) as key:
+                if reg.QueryValueEx(key, "") == (value, kind):
+                    back += 1
+                else:
+                    failed.append([path, value, kind])
         except OSError:
-            failed += 1
-    if not failed:
-        try:
+            failed.append([path, value, kind])
+    try:
+        if not failed:
             backup.unlink()
-        except OSError:
-            pass
+        elif back:  # следующая попытка не должна затереть новые настройки уже возвращённых событий
+            tmp = backup.with_name(backup.name + ".tmp")
+            tmp.write_text(json.dumps(failed, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, backup)
+    except OSError:
+        pass
     return back

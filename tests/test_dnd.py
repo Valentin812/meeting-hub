@@ -46,6 +46,21 @@ K = (dnd.KEY, dnd.VALUE)
 
 
 class DndTests(unittest.TestCase):
+    def test_denied_restore_keeps_backup_for_retry(self):
+        reg = FakeReg({})
+        with tempfile.TemporaryDirectory() as d:
+            backup = Path(d) / "b.json"
+            dnd.enable(backup, reg)
+            def denied(*args):
+                raise PermissionError
+            reg.DeleteValue = denied
+            self.assertEqual(dnd.restore(backup, reg), 0)
+            self.assertEqual(reg.values[K][0], 0)
+            self.assertTrue(backup.exists())
+            del reg.DeleteValue
+            self.assertEqual(dnd.restore(backup, reg), 1)
+            self.assertNotIn(K, reg.values)
+
     def test_enable_and_restore(self):
         reg = FakeReg({K: (1, 4)})
         with tempfile.TemporaryDirectory() as d:

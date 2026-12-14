@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -33,13 +34,21 @@ class Base(unittest.TestCase):
                                             encoding="utf-8")
         if transcript:
             wav.with_suffix(".txt").write_text(text or "[00:00:00] Вы: привет", encoding="utf-8")
-            (self.dir / f"{stem}.transcript.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+            (self.dir / f"{stem}.transcript.json").write_text(
+                json.dumps({"segments": [{"text": text or "привет"}]}), encoding="utf-8")
         if summary is not None:
             (self.dir / f"{stem}.summary.json").write_text(json.dumps(summary), encoding="utf-8")
         return wav
 
 
 class Cleanup(Base):
+    def test_incomplete_transcript_keeps_audio(self):
+        for i, contents in enumerate(('{"segments":[]}', '{"segments":[{"text":"  "}]}', '{', '[]')):
+            wav = self.rec(f"20260901_10000{i}", 40)
+            wav.with_suffix(".transcript.json").write_text(contents, encoding="utf-8")
+        self.rec("20260901_100005", 40).with_suffix(".txt").write_text("", encoding="utf-8")
+        self.assertEqual(daily.audio_cleanup(self.dir, 30), ([], 0))
+
     def test_deletes_only_old_audio_with_transcript(self):
         old = self.rec("20260901_100000", 40)
         old_no_text = self.rec("20260902_100000", 40, transcript=False)
@@ -136,17 +145,21 @@ class Autostart(unittest.TestCase):
     def test_command(self):
         self.assertEqual(daily.autostart_command(r"C:\A B\MeetingHub.exe"), '"C:\\A B\\MeetingHub.exe" --minimized')
 
-    @unittest.skipUnless(os.name == "nt", "Windows registry")
     def test_roundtrip_registry(self):
-        before = daily.autostart_enabled()
-        try:
+        # Никогда не подменять настоящий автозапуск пользователя путём к тестовому Python.
+        registry = mock.MagicMock()
+        values = {}
+        registry.SetValueEx.side_effect = lambda k, name, r, kind, v: values.update({name: (v, kind)})
+        registry.QueryValueEx.side_effect = lambda k, name: values.get(name, ("", 1))
+        registry.DeleteValue.side_effect = lambda k, name: values.pop(name)
+        with mock.patch.dict(sys.modules, {"winreg": registry}), mock.patch.object(daily, "os") as system:
+            system.name = "nt"
+            self.assertFalse(daily.autostart_enabled())
             daily.set_autostart(True, r"C:\nowhere\MeetingHub.exe")
             self.assertTrue(daily.autostart_enabled())
+            self.assertEqual(values[daily.RUN_NAME][0], '"C:\\nowhere\\MeetingHub.exe" --minimized')
             daily.set_autostart(False)
             self.assertFalse(daily.autostart_enabled())
-        finally:
-            if before:
-                daily.set_autostart(True)
 
 
 class UpdateOfferTests(unittest.TestCase):
