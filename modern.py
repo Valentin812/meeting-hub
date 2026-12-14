@@ -7,10 +7,10 @@
 """
 import math
 
+import theme
+
 
 _ORIG = {}         # исходные раскладки элементов ttk: к ним возвращаемся при смене темы
-_COUNT = 0
-_ALIVE = []        # PhotoImage удаляется вместе с объектом — держим ссылки на уровне модуля
 
 
 def _rgb(c):
@@ -20,8 +20,11 @@ def _rgb(c):
 
 def mix(a, b, t):
     """Смесь цветов: t=0 → a, t=1 → b."""
+    if t <= 0 or a == b:
+        return a
+    if t >= 1:
+        return b
     ra, rb = _rgb(a), _rgb(b)
-    t = max(0.0, min(1.0, t))
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ra, rb))
 
 
@@ -181,8 +184,10 @@ def to_data(rows):
     return " ".join("{" + " ".join(row) + "}" for row in rows)
 
 
-STYLES = ("TButton", "Accent.TButton", "TMenubutton", "TEntry", "Side.TEntry", "TCombobox", "TCheckbutton",
-          "TRadiobutton", "TNotebook.Tab", "Vertical.TScrollbar", "Horizontal.TScrollbar")
+STYLES = ("TButton", "Accent.TButton", "Side.TButton", "Tool.TButton", "Add.Side.TButton", "TMenubutton",
+          "Tool.TMenubutton", "TEntry", "Side.TEntry", "TCombobox", "TCheckbutton", "Meeting.TNotebook",
+          "Paper.TFrame", "TRadiobutton", "TNotebook.Tab", "Meeting.TNotebook.Tab", "Vertical.TScrollbar",
+          "Horizontal.TScrollbar", "Side.Vertical.TScrollbar", "Paper.Vertical.TScrollbar", "Player.Horizontal.TScale")
 
 
 def reset(st):
@@ -205,31 +210,57 @@ def reset(st):
 # Подключение к ttk
 # ---------------------------------------------------------------------------
 def install(root, st, pal):
-    """Скруглённые элементы для «плоских» тем. Возвращает список подключённых элементов."""
+    """Элементы ttk живут до закрытия Tk. Создаём их один раз на тему и масштаб."""
     reset(st)                                    # вернуть стандартную раскладку: тема могла смениться «на лету»
     kind = pal.get("relief")
     if kind not in ("flat", "pixel"):
         return []
-    global _COUNT
-    _COUNT += 1
-    P = "Mod%d." % _COUNT                        # у каждой темы свои имена элементов: старые не мешают новым
-    pixel = kind == "pixel"
-    import tkinter as tk
     try:
         k = max(1.0, min(2.5, float(root.tk.call("tk", "scaling")) / (96.0 / 72.0)))
     except Exception:
         k = 1.0
 
+    if not hasattr(root, "_modern_themes"):
+        root._modern_themes = {}
+    cache = root._modern_themes
+    key = pal["name"], k
+    if key not in cache:
+        cache[key] = _elements(root, st, pal, k, f"Mod{len(cache)}.")
+    done, layouts, _images = cache[key]          # без ссылок на PhotoImage элементы станут пустыми
+    for name, spec in layouts.items():
+        st.layout(name, spec)
+    st.configure("TScrollbar", troughcolor=pal["bg"], background=pal["bg"], borderwidth=0)
+    st.configure("Side.Vertical.TScrollbar", troughcolor=pal.get("sidebar", pal["bg"]))
+    st.configure("Paper.Vertical.TScrollbar", troughcolor=pal["surface"])
+    st.configure("TNotebook", borderwidth=0, tabmargins=(0, 0, 0, 0))
+    selected = pal["accent_fg"] if kind == "pixel" else pal["text"] if _mac(pal) else pal["accent"]
+    st.map("TNotebook.Tab", foreground=[("selected", selected), ("active", pal["text"])])
+    return done
+
+
+def _mac(pal):
+    return pal["name"] in ("mac", "mac_dark")
+
+
+def _elements(root, st, pal, k, P):
+    import tkinter as tk
+    pixel = pal["relief"] == "pixel"
+
     def px(v):
         return max(1, int(round(v * k)))
 
     bg, sf, br = pal["bg"], pal["surface"], pal["border"]
+    side = pal.get("sidebar", bg)
+    nav = theme.sidebar_colors(pal)
     accent, ahov = pal["accent"], pal["accent_hover"]
-    keep, done = [], []
+    keep, done, layouts = [], [], {}
 
     def img(rows):
-        im = tk.PhotoImage(master=root, width=len(rows[0]), height=len(rows))
-        im.put(to_data(rows))
+        # Один блок RGB вместо разбора тысяч имён цветов в Tcl при первом показе темы.
+        colors = {color: bytes(_rgb(color)) for row in rows for color in set(row)}
+        header = f"P6\n{len(rows[0])} {len(rows)}\n255\n".encode("ascii")
+        data = b"".join(colors[c] for row in rows for c in row)
+        im = tk.PhotoImage(master=root, data=header + data, format="PPM")
         keep.append(im)
         return str(im)
 
@@ -243,50 +274,58 @@ def install(root, st, pal):
 
     def layout(name, spec, needs):
         if all(n in done for n in needs):
-            try:
-                st.layout(name, spec)
-            except Exception:
-                pass
+            layouts[name] = spec
 
     box = pixel_rows if pixel else rounded_rows
     bwid = 2 * px(1) if pixel else 1.0
-    mac = "sidebar" in pal and not pixel       # Mac-темы: свои кнопки и вкладки-переключатель
+    mac = _mac(pal)                             # Mac-темы: свои кнопки и вкладки-переключатель
     # r — и радиус, и неизменяемая рамка картинки: всё, что не однотонно, должно попасть в рамку,
     # иначе середина повторяется «плиткой». У пикселя углы и нижняя грань занимают 3 крупных пикселя.
     r, bh, bw_ = (px(9) if pixel else px(6) if mac else px(9)), px(36), px(36)
     # кнопки
-    def button(prefix, fill, border, hover, press, off):
-        return element(prefix, img(box(bw_, bh, r, fill, border, bg, bwid, bevel=pixel)),
-                       ("disabled", img(box(bw_, bh, r, off, br, bg, bwid))),
-                       ("pressed", img(box(bw_, bh, r, press, border, bg, bwid))),
-                       ("active", img(box(bw_, bh, r, hover, border, bg, bwid, bevel=pixel))),
+    def button(prefix, fill, border, hover, press, off, corner=bg, quiet=False):
+        return element(prefix, img(box(bw_, bh, r, fill, border, corner, bwid, bevel=pixel)),
+                       ("disabled", img(box(bw_, bh, r, off, off if quiet else br, corner, bwid))),
+                       ("pressed", img(box(bw_, bh, r, press, press if quiet else border, corner, bwid))),
+                       ("active", img(box(bw_, bh, r, hover, hover if quiet else border, corner, bwid, bevel=pixel))),
                        border=(r, r, r, r), sticky="nswe", padding=(r // 2, 2, r // 2, 2))
     button(P + "Button.border", pal["btn"], br, pal["hover"], mix(pal["hover"], br, 0.6), bg)
+    if side != bg:
+        button(P + "Side.border", nav["btn"], nav["border"], nav["hover"], mix(nav["hover"], nav["border"], .6), side, side)
+        button(P + "Add.border", side, side, nav["hover"], nav["border"], side, side, quiet=True)
+        button(P + "Tool.border", bg, bg, pal["hover"], br, bg, quiet=True)
     button(P + "Accent.border", accent, accent, ahov, mix(ahov, "#000000", 0.15), pal["hover"])
     body = lambda ctrl: [(P + "%s.border" % ctrl, {"sticky": "nswe", "children": [
         ("Button.focus", {"sticky": "nswe", "children": [
             ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})]})]
     layout("TButton", body("Button"), [P + "Button.border"])
+    side_btn = "Side" if side != bg else "Button"
+    layout("Side.TButton", body(side_btn), [P + side_btn + ".border"])
+    tool = "Tool" if side != bg else "Button"
+    add = "Add" if side != bg else "Button"
+    layout("Tool.TButton", body(tool), [P + tool + ".border"])
+    layout("Add.Side.TButton", body(add), [P + add + ".border"])
     layout("Accent.TButton", body("Accent"), [P + "Accent.border"])
-    layout("TMenubutton", [(P + "Button.border", {"sticky": "nswe", "children": [
-        ("Menubutton.focus", {"sticky": "nswe", "children": [
-            ("Menubutton.indicator", {"side": "right", "sticky": ""}),
-            ("Menubutton.padding", {"expand": "1", "sticky": "we", "children": [
-                ("Menubutton.label", {"side": "left", "sticky": ""})]})]})]})], [P + "Button.border"])
+    for style, name in (("TMenubutton", "Button"), ("Tool.TMenubutton", tool)):
+        layout(style, [(P + name + ".border", {"sticky": "nswe", "children": [
+            ("Menubutton.focus", {"sticky": "nswe", "children": [
+                ("Menubutton.indicator", {"side": "right", "sticky": ""}),
+                ("Menubutton.padding", {"expand": "1", "sticky": "we", "children": [
+                    ("Menubutton.label", {"side": "left", "sticky": ""})]})]})]})], [P + name + ".border"])
 
     # поля ввода; для поля на боковой панели (Side.TEntry) углы закрашены цветом панели
     if True:
         fh, fr = px(34), (px(9) if pixel else px(6) if mac else px(8))
         fbw = 2 * px(1) if pixel else 1.0
 
-        def field(name, corner):
-            element(name, img(box(px(34), fh, fr, sf, br, corner, fbw)),
-                    ("focus", img(box(px(34), fh, fr, sf, accent, corner, 2 * px(1) if pixel else px(1.5)))),
+        def field(name, corner, colors):
+            fill = colors["surface"]
+            element(name, img(box(px(34), fh, fr, fill, colors["border"], corner, fbw)),
+                    ("focus", img(box(px(34), fh, fr, fill, colors["accent"], corner, 2 * px(1) if pixel else px(1.5)))),
                     ("disabled", img(box(px(34), fh, fr, bg, br, corner, fbw))),
                     border=(fr, fr, fr, fr), sticky="nswe", padding=(px(6), px(2), px(6), px(2)))
-        field(P + "Entry.field", bg)
-        side = pal.get("sidebar", bg)
-        field(P + "SideEntry.field", side)
+        field(P + "Entry.field", bg, pal)
+        field(P + "SideEntry.field", side, nav)
         for style_name, fld in (("TEntry", P + "Entry.field"), ("Side.TEntry", P + "SideEntry.field")):
             layout(style_name, [(fld, {"sticky": "nswe", "children": [
                 ("Entry.padding", {"sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})],
@@ -300,17 +339,22 @@ def install(root, st, pal):
     # галочки и переключатели
     cs = px(18)
     mark = pal["accent_fg"]
-    ck = lambda on, f, b: img(check_rows(cs, on, f, b, bg, mark, radius=px(4) if mac else None, box=box))
-    element(P + "check", ck(False, sf, pal["faint"]), ("disabled", ck(False, bg, br)),
+
+    def indicator(rows):
+        return img([row + [bg] * px(6) for row in rows])
+
+    ck = lambda on, f, b: indicator(check_rows(cs, on, f, b, bg, mark, radius=px(4) if mac else None, box=box))
+    element(P + "check", ck(False, sf, pal["faint"]), ("disabled", "selected", ck(True, pal["faint"], br)),
+            ("disabled", ck(False, bg, br)),
             ("selected", "active", ck(True, ahov, ahov)), ("selected", ck(True, accent, accent)),
             ("active", ck(False, sf, accent)), sticky="")
     layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         (P + "check", {"side": "left", "sticky": ""}),
         ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
             ("Checkbutton.label", {"sticky": "nswe"})]})]})], [P + "check"])
-    element(P + "radio", img(radio_rows(cs, False, sf, pal["faint"], bg, accent, pixel)),
-            ("selected", img(radio_rows(cs, True, sf, accent, bg, accent, pixel))),
-            ("active", img(radio_rows(cs, False, sf, accent, bg, accent, pixel))), sticky="")
+    element(P + "radio", indicator(radio_rows(cs, False, sf, pal["faint"], bg, accent, pixel)),
+            ("selected", indicator(radio_rows(cs, True, sf, accent, bg, accent, pixel))),
+            ("active", indicator(radio_rows(cs, False, sf, accent, bg, accent, pixel))), sticky="")
     layout("TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
         (P + "radio", {"side": "left", "sticky": ""}),
         ("Radiobutton.focus", {"side": "left", "sticky": "w", "children": [
@@ -332,35 +376,49 @@ def install(root, st, pal):
                 ("selected", img(underline_tab_rows(px(30), th, bg, br, accent, px(3)))),
                 ("active", img(underline_tab_rows(px(30), th, pal["hover"], br))),
                 border=(px(4), px(4), px(4), px(4)), sticky="nswe", padding=(0, 0, 0, 0))
-    layout("TNotebook.Tab", [(P + "tab", {"sticky": "nswe", "children": [
-        ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
-            ("Notebook.focus", {"side": "top", "sticky": "nswe", "children": [
-                ("Notebook.label", {"side": "top", "sticky": ""})]})]})]})], [P + "tab"])
+    meeting_tab = P + "tab"
+    if not pixel and not mac:
+        meeting_tab = P + "meeting_tab"
+        def tab(fill, edge):
+            return img(segment_rows(px(32), th, px(1), px(9), fill, edge, bg))
+        element(meeting_tab, tab(bg, bg), ("selected", tab(sf, br)), ("active", tab(pal["hover"], pal["hover"])),
+                border=px(11), sticky="nswe", padding=0)
+    for style, item in (("TNotebook.Tab", P + "tab"), ("Meeting.TNotebook.Tab", meeting_tab)):
+        layout(style, [(item, {"sticky": "nswe", "children": [
+            ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+                ("Notebook.focus", {"side": "top", "sticky": "nswe", "children": [
+                     ("Notebook.label", {"side": "top", "sticky": ""})]})]})]})], [item])
+
+    # Вкладки встречи — без второй прямоугольной рамки за листом документа.
+    if not pixel:
+        layout("Meeting.TNotebook", [("Notebook.padding", {"sticky": "nswe"})], [])
+        radius = px(14)
+        element(P + "paper", img(box(px(36), px(36), radius, sf, br, bg)), border=radius, sticky="nswe")
+        layout("Paper.TFrame", [(P + "paper", {"sticky": "nswe"})], [P + "paper"])
+        # У шкалы сохраняем имена trough и slider: ttk использует их при перемотке мышью.
+        track, knob = P + "Player.trough", P + "Player.slider"
+        element(track, img(box(px(12), px(5), px(2), br, br, bg)), border=px(2), sticky="we")
+        element(knob, img(box(px(16), px(16), px(8), accent, accent, bg)), sticky="")
+        layout("Player.Horizontal.TScale", [(track, {"sticky": "we", "children": [
+            (knob, {"side": "left", "sticky": ""})]})], [track, knob])
 
     # прокрутка: тонкий бегунок без стрелок
     sw, sh, sm = px(14), px(28), px(4)
-    for orient, vert in (("Vertical", True), ("Horizontal", False)):
-        rows_n = thumb_rows(sw, sh, sm, accent if pixel else mix(br, pal["muted"], 0.35), bg, pixel)
-        rows_h = thumb_rows(sw, sh, sm, ahov if pixel else pal["muted"], bg, pixel)
+    for style, outer, colors in (("Vertical", bg, pal), ("Horizontal", bg, pal),
+                                 ("Side.Vertical", side, nav), ("Paper.Vertical", sf, pal)):
+        orient = style.split(".")[-1]
+        vert = orient == "Vertical"
+        normal = accent if pixel else mix(colors["border"], colors["muted"], .45)
+        rows_n = thumb_rows(sw, sh, sm, normal, outer, pixel)
+        rows_h = thumb_rows(sw, sh, sm, ahov if pixel else colors["muted"], outer, pixel)
         if not vert:
             rows_n = [list(c) for c in zip(*rows_n)]
             rows_h = [list(c) for c in zip(*rows_h)]
-        name = P + "%s.thumb" % orient
+        name = P + "%s.thumb" % style
         edge = px(8)
         element(name, img(rows_n), ("active", img(rows_h)),
                 border=(0, edge, 0, edge) if vert else (edge, 0, edge, 0), sticky="nswe")
-        layout(orient + ".TScrollbar", [("%s.Scrollbar.trough" % orient, {"sticky": "ns" if vert else "we",
+        layout(style + ".TScrollbar", [("%s.Scrollbar.trough" % orient, {"sticky": "ns" if vert else "we",
                                                                          "children": [(name, {"expand": "1", "sticky": "nswe"})]})],
                [name])
-    try:
-        st.configure("TScrollbar", troughcolor=bg, background=bg, borderwidth=0)
-        st.configure("TNotebook", borderwidth=0, tabmargins=(0, 0, 0, 0))
-        if pixel:
-            st.map("TNotebook.Tab", foreground=[("selected", pal["accent_fg"]), ("active", pal["text"])])
-        else:
-            st.map("TNotebook.Tab", foreground=[("selected", pal["text"] if mac else accent),
-                                                ("active", pal["text"])])
-    except Exception:
-        pass
-    _ALIVE.extend(keep)           # картинки должны жить всё время работы: иначе элементы рисуются пустыми
-    return done
+    return done, layouts, keep

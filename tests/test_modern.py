@@ -30,8 +30,31 @@ class ModernTests(unittest.TestCase):
             self.assertEqual(rows[5][0], p["bg"])
             self.assertIn("{", modern.to_data(modern.underline_tab_rows(10, 8, p["bg"], p["border"], p["accent"])))
 
-    def test_images_kept_at_module_level(self):
-        self.assertIsInstance(modern._ALIVE, list)      # иначе PhotoImage удаляются и элементы рисуются пустыми
+    @unittest.skipUnless(sys.platform == "win32", "требуется окно Tk")
+    def test_preview_keeps_and_reuses_images(self):
+        import gc
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        st = ttk.Style(root)
+        initial = set(root.image_names())
+        self.assertTrue(theme.apply(root, "light")["modern"])
+        light = set(root.image_names()) - initial
+        self.assertTrue(light)
+        buttons = st.layout("Accent.TButton")
+        self.assertTrue(theme.apply(root, "pixel")["modern"])
+        self.assertNotEqual(st.layout("Accent.TButton"), buttons)
+        theme.apply(root, "win95")
+        gc.collect()
+        images = set(root.image_names())
+        self.assertTrue(light <= images)
+        self.assertTrue(theme.apply(root, "light")["modern"])
+        self.assertEqual(st.layout("Accent.TButton"), buttons)
+        self.assertEqual(set(root.image_names()), images)
+        root.update_idletasks()
 
     def test_originals_taken_before_any_change(self):
         class FakeStyle:

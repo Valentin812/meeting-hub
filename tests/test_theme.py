@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import theme  # noqa: E402
@@ -27,7 +28,7 @@ class ThemeTests(unittest.TestCase):
                 if key == "pill":
                     for bg, fg in val.values():
                         self.assertRegex(bg, HEX, name); self.assertRegex(fg, HEX, name)
-                elif key in ("bg", "surface", "text", "muted", "faint", "border", "accent", "accent_fg",
+                elif key in ("bg", "surface", "sidebar", "text", "muted", "faint", "border", "accent", "accent_fg",
                              "accent_hover", "select", "select_fg", "hover", "card", "btn", "me", "they"):
                     self.assertRegex(val, HEX, f"{name}.{key}")
         self.assertEqual(set(theme.ORDER), set(theme.THEMES))
@@ -36,11 +37,27 @@ class ThemeTests(unittest.TestCase):
         for name, p in theme.THEMES.items():
             pairs = [("text", "bg"), ("text", "surface"), ("muted", "bg"), ("muted", "surface"),
                      ("select_fg", "select"), ("accent_fg", "accent"), ("text", "btn"), ("text", "hover"),
-                     ("me", "surface"), ("they", "surface")]
+                     ("me", "surface"), ("they", "surface"), ("muted", "hover"), ("accent_fg", "accent_hover")]
+            if name in ("office", "graphite", "light", "dark", "latte", "cappuccino"):
+                pairs.append(("accent", "bg"))             # подпись выбранной вкладки
             for fg, bg in pairs:
                 self.assertGreaterEqual(contrast(p[fg], p[bg]), 4.5, f"{name}: {fg} на {bg}")
             for kind, (bg, fg) in p["pill"].items():
-                self.assertGreaterEqual(contrast(fg, bg), 4.0, f"{name}: метка {kind}")
+                self.assertGreaterEqual(contrast(fg, bg), 4.5, f"{name}: метка {kind}")
+
+    def test_sidebar_contrast(self):
+        for name, p in theme.THEMES.items():
+            nav = theme.sidebar_colors(p)
+            for bg in (p.get("sidebar", p["bg"]), nav["hover"]):
+                for fg in ("text", "muted"):
+                    self.assertGreaterEqual(contrast(nav[fg], bg), 4.5, f"{name}: {fg} на панели")
+            if p["relief"] == "flat":
+                # Статусы плоских карточек — цветной текст без собственной подложки.
+                for bg in (p["sidebar"], nav["hover"], nav["select"]):
+                    for kind, (_, fg) in nav["pill"].items():
+                        if bg == nav["select"] == nav["accent"]:
+                            fg = nav["select_fg"]
+                        self.assertGreaterEqual(contrast(fg, bg), 4.5, f"{name}: {kind} на {bg}")
 
     def test_light_not_glaring_dark_not_black(self):
         self.assertLess(lum(theme.THEMES["light"]["bg"]), 0.84)         # заметно мягче белого
@@ -56,14 +73,26 @@ class ThemeTests(unittest.TestCase):
             self.assertIn("sidebar", p)
             self.assertNotEqual(p["sidebar"], p["bg"])
             self.assertEqual(p["select_fg"], "#ffffff")                  # синее выделение с белым текстом
-            self.assertGreaterEqual(contrast(p["text"], p["sidebar"]), 4.5)
-            self.assertGreaterEqual(contrast(p["muted"], p["sidebar"]), 4.5)
         self.assertLess(lum(theme.THEMES["mac"]["sidebar"]), 0.75)
 
-    def test_resolve(self):
-        self.assertEqual(theme.resolve("latte"), "latte")
-        self.assertIn(theme.resolve("system"), ("light", "dark"))
-        self.assertIn(theme.resolve("нет такой"), ("light", "dark"))
+    def test_reading_size_from_settings(self):
+        for value in (None, 0, -100, 999, "large", [], {}):
+            self.assertEqual(theme.reading_size(value), theme.DEFAULT_READING_SIZE)
+        for value in (10, 11, 13):
+            self.assertEqual(theme.reading_size(value), value)
+
+    def test_system_theme_follows_windows(self):
+        for dark, name in ((False, "office"), (True, "graphite")):
+            with self.subTest(dark=dark), patch.object(theme, "windows_dark", return_value=dark):
+                for mode in ("system", "нет такой", [], None):
+                    self.assertEqual(theme.resolve(mode), name)
+                self.assertEqual(theme.THEMES[name]["dark"], dark)
+
+    def test_manual_themes_do_not_depend_on_windows(self):
+        with patch.object(theme, "windows_dark") as windows_dark:
+            for name in theme.ORDER:
+                self.assertEqual(theme.resolve(name), name)
+            windows_dark.assert_not_called()
 
 
 if __name__ == "__main__":

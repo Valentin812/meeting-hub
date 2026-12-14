@@ -9,49 +9,70 @@ import chat
 import privacy
 import theme
 import transcriber as tr_mod
+import widgets
 
 
 class ChatUI:
+    EXAMPLES = ("О чём договорились?", "Кто за что отвечает и какие сроки?", "Какие вопросы остались открытыми?")
+
+    def _chat_panel(self, parent):
+        # Сначала резервируем место под ввод: при крупном тексте прокручивается только история.
+        controls = ttk.Frame(parent)
+        controls.pack(side="bottom", fill="x")
+        paper = ttk.Frame(parent, style="Paper.TFrame", padding=8)
+        paper.pack(fill="both", expand=True)
+        return widgets.document(paper, self.pal), controls
+
     def build_chat_tab(self, nb):
-        tab = ttk.Frame(nb, padding=(0, 8, 0, 0))
-        nb.add(tab, text="Спросить ИИ")
+        self.chat_tab = ttk.Frame(nb, padding=(0, 8, 0, 0))
+        nb.add(self.chat_tab, text="Спросить ИИ")
         self.chat_histories = {}
         self.chat_busy = False
         self.chat_cancel = threading.Event()
-        pal = self.pal
-        self.chat_log = tk.Text(tab, wrap="word", height=10)
-        theme.text_style(self.chat_log, pal)
-        self.chat_log.config(state="disabled")
-        self.chat_log.pack(fill="both", expand=True)
-        self.chat_tags()
-        row = ttk.Frame(tab)
+        self.chat_log, controls = self._chat_panel(self.chat_tab)
+        row = ttk.Frame(controls)
         row.pack(fill="x", pady=(6, 0))
         self.chat_var = tk.StringVar()
-        self.chat_entry = ttk.Entry(row, textvariable=self.chat_var)
+        self.chat_entry = ttk.Entry(row, textvariable=self.chat_var, width=4)
         self.chat_entry.pack(side="left", fill="x", expand=True)
         self.chat_entry.bind("<Return>", lambda _e: self.chat_send())
         self.chat_btn = ttk.Button(row, text="Спросить", style="Accent.TButton", command=self.chat_send)
         self.chat_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="Очистить", command=self.chat_clear).pack(side="left", padx=(6, 0))
-        game = ttk.Frame(tab)
-        game.pack(fill="x", pady=(6, 0))
-        ttk.Button(game, text="🎯 Игра «Кто говорит?» — научить программу голосам",
-                   command=lambda: self.voice_game(self.selected)).pack(side="left")
-        self.chat_note = ttk.Label(tab, style="Small.TLabel", wraplength=560, justify="left",
-                                   text=self.chat_note_text())
+        ttk.Button(row, text="Очистить", style="Tool.TButton", width=0, command=self.chat_clear).pack(side="left", padx=(6, 0))
+        for i, question in enumerate(self.EXAMPLES):
+            self.chat_log.tag_bind(f"example{i}", "<ButtonRelease-1>", lambda _e, q=question: self._use_example(q))
+            self.chat_log.tag_bind(f"example{i}", "<Enter>", lambda _e, n=i: self._example_hover(n))
+            self.chat_log.tag_bind(f"example{i}", "<Leave>", lambda _e: self._example_hover(None))
+        self.chat_game = ttk.Button(controls, text="Игра «Кто говорит?»", style="Tool.TButton",
+                                    command=lambda: self.voice_game(self.selected))
+        self.chat_note = ttk.Label(controls, style="Small.TLabel", wraplength=560, justify="left",
+                                    text=self.chat_note_text())
         self.chat_note.pack(anchor="w", pady=(4, 0))
+        controls.bind("<Configure>", lambda e: self.chat_note.configure(wraplength=max(200, e.width - 6)))
         self.render_chat()
 
-    def chat_tags(self):
-        pal = self.pal
-        self.chat_log.tag_configure("me", foreground=pal["me"], font=(theme.FONT, 10, "bold"))
-        self.chat_log.tag_configure("ai", foreground=pal["they"], font=(theme.FONT, 10, "bold"))
-        self.chat_log.tag_configure("hint", foreground=pal["muted"])
+    def _example_hover(self, index):
+        self.chat_log.configure(cursor="hand2" if index is not None else "")
+        self.chat_log.tag_remove("hover_example", "1.0", "end")
+        if index is not None:
+            self.chat_log.tag_add("hover_example", *self.chat_log.tag_ranges(f"example{index}"))
+
+    def _use_example(self, question):
+        """Это заготовка вопроса: не отправляем её и не затираем написанное пользователем."""
+        if self.chat_log.tag_ranges("sel"):
+            return
+        draft = self.chat_var.get().strip()
+        if draft and draft not in self.EXAMPLES:
+            question = draft + " " + question
+        self.chat_var.set(question)
+        self.chat_entry.focus_set()
+        self.chat_entry.icursor("end")
+        self.chat_entry.xview_moveto(1)
 
     def chat_restyle(self):
-        theme.text_style(self.chat_log, self.pal)
-        self.chat_log.config(state="disabled")
-        self.chat_tags()
+        theme.text_style(self.chat_log, self.pal, paper=True)
+        if getattr(self, "all_chat_log", None) is not None and self.all_chat_log.winfo_exists():
+            theme.text_style(self.all_chat_log, self.pal, paper=True)
 
     # ---- журнал
     def _chat_key(self):
@@ -72,18 +93,25 @@ class ChatUI:
         if self.chat_busy and getattr(self, "_chat_shown", None) == self._chat_key():
             return                                     # идёт ответ — не стираем его на полуслове
         self._chat_shown = self._chat_key()
+        if getattr(self, "selected", None) and self.selected.exists():
+            self.chat_game.pack(anchor="w", before=self.chat_note, pady=(6, 0))
+        else:
+            self.chat_game.pack_forget()
         if hasattr(self, "chat_note"):
             self.chat_note.config(text=self.chat_note_text())
-        self.chat_log.config(state="normal")
-        self.chat_log.delete("1.0", "end")
-        self.chat_log.config(state="disabled")
         hist = self.chat_histories.get(self._chat_key(), [])
+        chunks = []
         if not hist:
-            self._chat_write("Спросите, например: «О чём договорились?», «Какие задачи у меня?», "
-                             "«Что говорил Иван про бюджет?»\n", "hint")
+            chunks.append(("Спросить о встрече\n", ("first_h", "spark")))
+            chunks.append(("Выберите вопрос или напишите свой.\n", ("hint",)))
+            for i, question in enumerate(self.EXAMPLES):
+                chunks.append(("→\t" + question + "\n", ("example", f"example{i}")))
         for m in hist:
-            self._chat_write(("Вы: " if m["role"] == "user" else "ИИ: "), "me" if m["role"] == "user" else "ai")
-            self._chat_write(m["content"] + "\n\n")
+            chunks.append(("Вы: ", ("me",)) if m["role"] == "user" else ("ИИ: ", ("ai",)))
+            chunks.append((m["content"] + "\n\n", ()))
+        self._write(self.chat_log, chunks, self._section_images)
+        if hist:
+            self.chat_log.see("end")
 
     def chat_clear(self):
         self.chat_histories.pop(self._chat_key(), None)
@@ -128,6 +156,8 @@ class ChatUI:
             return
         hist = self.chat_histories.setdefault(key, [])
         messages = chat.build_messages(context, hist, question)
+        if not hist:
+            self._write(self.chat_log, [])
         hist.append({"role": "user", "content": question})
         self.chat_var.set("")
         self._chat_write("Вы: ", "me")
@@ -186,13 +216,9 @@ class ChatUI:
         win.geometry(theme.size(win, 720, 560))
         frame = ttk.Frame(win, padding=12)
         frame.pack(fill="both", expand=True)
-        log = tk.Text(frame, wrap="word", height=10)
-        theme.text_style(log, self.pal)
-        log.tag_configure("me", foreground=self.pal["me"], font=(theme.FONT, 10, "bold"))
-        log.tag_configure("ai", foreground=self.pal["they"], font=(theme.FONT, 10, "bold"))
-        log.tag_configure("hint", foreground=self.pal["muted"])
-        log.pack(fill="both", expand=True)
-        row = ttk.Frame(frame)
+        self.all_chat_log, controls = self._chat_panel(frame)
+        log = self.all_chat_log
+        row = ttk.Frame(controls)
         row.pack(fill="x", pady=(8, 0))
         var = tk.StringVar()
         entry = ttk.Entry(row, textvariable=var)
@@ -202,7 +228,7 @@ class ChatUI:
         note = ("Отвечает по итогам всех встреч. "
                 + ("Конфиденциальные встречи не используются. " if self.cloud_chat_on() else "")
                 + "Модель может ошибаться — важное проверяйте.")
-        ttk.Label(frame, text=note, style="Small.TLabel", wraplength=680, justify="left").pack(anchor="w", pady=(6, 0))
+        ttk.Label(controls, text=note, style="Small.TLabel", wraplength=680, justify="left").pack(anchor="w", pady=(6, 0))
         state = {"busy": False, "hist": []}
 
         def write(text, tag=None):

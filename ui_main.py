@@ -11,7 +11,7 @@ import threading
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 
 import appmute
 import daily
@@ -31,7 +31,6 @@ from meeting_detector import ASKING, COUNTDOWN, ENDING, IN_MEETING
 
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
           "ноября", "декабря"]
-SEARCH_HINT = "Поиск: название, слова из разговора…"
 
 
 STAMP_RE = re.compile(r"(20\d\d)[-_.]?(\d\d)[-_.]?(\d\d)(?:[ _T.-]?(\d\d)[-_:.]?(\d\d))?")
@@ -82,6 +81,25 @@ def meeting_title(item):
     return title or "Запись без названия"
 
 
+def display_title(item):
+    """У названия из окна сервис уже указан в строке с датой. Пользовательское имя не сокращаем."""
+    title = meeting_title(item)
+    service = (item.get("meeting") or "").strip()
+    if not (item.get("title") or "").strip() and service:
+        return title.removesuffix(" | " + service).rstrip() or title
+    return title
+
+
+def task_details(task):
+    """Исполнители и срок: метки остаются в копируемом тексте, выделены только известные значения."""
+    who = str(task.get("owner") or "").strip()
+    when = str(task.get("deadline") or "").strip()
+    return [("Исполнители: ", ("details",)),
+            (who or "не назначены", ("details", "person") if who else ("details",)),
+            ("   ·   Срок: ", ("details",)),
+            ((when or "не указан") + "\n", ("details", "deadline") if when else ("details",))]
+
+
 def read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -103,110 +121,170 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         h = min(int(760 * k), root.winfo_screenheight() - 90)
         root.geometry(f"{w}x{h}+{max(0, (root.winfo_screenwidth() - w) // 2)}+20")
 
-        self._icons = {"logo": widgets.app_icon(30), "window": widgets.app_icon(64)}
+        self._icons = {"logo": widgets.app_icon(round(34 * k)), "window": widgets.app_icon(64)}
         if self._icons["window"] is not None:
             try:
                 root.iconphoto(True, self._icons["window"])
             except tk.TclError:
                 pass
-        header = ttk.Frame(root, padding=(18, 14, 18, 4))
+        body = self.body = ttk.PanedWindow(root, orient="horizontal")
+        body.pack(fill="both", expand=True)
+        self.reading = False
+        left = self.sidebar = ttk.Frame(body, padding=(14, 14, 14, 16), style="Side.TFrame")
+        body.add(left, weight=0)
+        workspace = ttk.Frame(body)
+        body.add(workspace, weight=1)
+
+        # При перетаскивании разделителя оставляем место кнопкам и обеим шкалам.
+        def fit_sidebar():
+            if not self.reading and body.winfo_width() > 1:
+                pos = body.sashpos(0)
+                limit = body.winfo_width() - round(570 * k)
+                width = max(round(278 * k), min(pos, limit))
+                if width != pos:
+                    body.sashpos(0, width)
+
+        # Сам ttk заканчивает раскладку панелей после Configure.
+        left.bind("<Configure>", lambda _e: body.after_idle(fit_sidebar))
+        body.bind("<Configure>", lambda _e: body.after_idle(fit_sidebar))
+        header = ttk.Frame(workspace, padding=(18, 10, 20, 10))
         header.pack(fill="x")
-        if self._icons["logo"] is not None:
-            ttk.Label(header, image=self._icons["logo"]).pack(side="left", padx=(0, 10))
-        ttk.Label(header, text="Meeting Hub", style="Title.TLabel").pack(side="left")
+        header.bind("<Configure>", self._fit_status)
         self.status = widgets.Pill(header, pal)
-        self.status.pack(side="left", padx=(16, 0))
         self.work = widgets.Pill(header, pal, size=9)          # фоновая обработка — отдельно от встречи
         self.work.bind("<Button-1>", lambda _e: self.select_working())
         self.work.configure(cursor="hand2")
-        ttk.Button(header, text="⚙", width=3, command=self.open_settings_dialog).pack(side="right")
+        self.settings_btn = ttk.Button(header, text="⚙", width=0, style="Tool.TButton", command=self.open_settings_dialog)
+        self.settings_btn.pack(side="right")
         self.rec_btn = ttk.Button(header, text="●  Записать", style="Accent.TButton",
                                   command=self.toggle_recording_button)
-        self.rec_btn.pack(side="right", padx=(0, 8))
-        self.mute_btn = ttk.Button(header, text="", command=self.toggle_mic_mute)
-        self.sysmute_btn = ttk.Button(header, text="", command=self.toggle_system_mute)
-        self.confrec_btn = ttk.Button(header, text="", command=self.toggle_recording_confidential)
-        self.update_btn = ttk.Button(header, text="", command=lambda: self.install_found_update())
+        self.rec_btn.pack(side="right", padx=(0, 12))
+        self.status.pack(side="left")
+        self.read_btn = ttk.Button(header, text="Режим чтения", width=0, compound="left", style="Tool.TButton",
+                                   command=self.toggle_reading)
+        self.read_btn.pack(side="right", padx=(0, 16))
+        root.bind("<F11>", self.toggle_reading)
+        root.bind("<Escape>", self._exit_reading)
         self._header = header
-        self.substatus = ttk.Label(root, text="", style="Small.TLabel", padding=(18, 0, 18, 10))
-        self.substatus.pack(fill="x")
-        ttk.Separator(root).pack(fill="x")
-
-        body = ttk.PanedWindow(root, orient="horizontal")
-        body.pack(fill="both", expand=True)
+        # Звук и уровни живут в одной строке. Они не могут вытеснить «Остановить».
+        self._activity = ttk.Frame(workspace, padding=(18, 0, 20, 9))
+        self.substatus = ttk.Label(self._activity, text="", style="Small.TLabel")
+        self._sources = ttk.Frame(self._activity)
+        self._level_images = widgets.level_images(root, pal)
+        self._source_controls = {}
+        self._mic_on, self._sys_on, self._rec_private = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar()
+        ttk.Label(self._sources, text="В записи:", style="Muted.TLabel").pack(side="left")
+        for name, label, variable, cmd in (("mic", "Микрофон", self._mic_on, self.toggle_mic_mute),
+                                            ("system", "Звук ПК", self._sys_on, self.toggle_system_mute)):
+            control = ttk.Checkbutton(self._sources, text=label, variable=variable, command=cmd, compound="right")
+            control.pack(side="left", padx=(12, 0))
+            self._source_controls[name] = control
+        ttk.Checkbutton(self._sources, text="Конфиденциально", variable=self._rec_private,
+                        command=self.toggle_recording_confidential).pack(side="left", padx=(12, 0))
+        ttk.Frame(workspace, height=1, style="Rule.TFrame").pack(fill="x", padx=(18, 20))
 
         # Слева — встречи
-        left = ttk.Frame(body, padding=(12, 12, 6, 12), width=400, style="Side.TFrame")
-        body.add(left, weight=0)
-        top = ttk.Frame(left, style="Side.TFrame")
-        top.pack(fill="x", pady=(0, 8))
-        self.add_btn = ttk.Button(top, text="＋ Файл", command=self.add_files)
-        self.add_btn.pack(side="right", padx=(6, 0))
+        brand = ttk.Frame(left, style="Side.TFrame")
+        brand.pack(fill="x", padx=6, pady=(0, 18))
+        if self._icons["logo"] is not None:
+            ttk.Label(brand, image=self._icons["logo"], style="Side.Title.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Label(brand, text="Meeting Hub", style="Side.Title.TLabel").pack(side="left")
+        search = ttk.Frame(left, style="Side.TFrame")
+        search.pack(fill="x", pady=(0, 14))
         self.search_var = tk.StringVar()
-        self.search_entry = ttk.Entry(top, textvariable=self.search_var, style="Side.TEntry")
+        self.clear_btn = ttk.Button(search, text="×", width=1, style="Side.TButton", command=self.clear_search)
+        self.search_entry = ttk.Entry(search, textvariable=self.search_var, style="Side.TEntry", width=14)
         self.search_entry.pack(side="left", fill="x", expand=True)
+        self.search_icon = ttk.Label(self.search_entry, text="⌕", style="Search.TLabel")
+        self.search_icon.place(x=round(11 * k), rely=.5, anchor="w")
+        self.search_hint = ttk.Label(self.search_entry, text="Поиск по встречам", style="Search.TLabel")
+        self.search_key = ttk.Label(self.search_entry, text="Ctrl+F", style="Search.TLabel")
+        for label in (self.search_icon, self.search_hint, self.search_key):
+            label.bind("<Button-1>", self.focus_search)
+            label.configure(cursor="xterm")
         self._search_placeholder(True)
         self.search_entry.bind("<FocusIn>", lambda _e: self._search_placeholder(False))
         self.search_entry.bind("<FocusOut>", lambda _e: self._search_placeholder(True))
+        self.search_entry.bind("<Escape>", self.clear_search)
+        self.search_entry.bind("<Return>", self._open_result)
+        self.search_entry.bind("<Down>", self._open_result)
+        root.bind("<Control-KeyPress>", self._search_shortcut, add="+")
         self._search_job = None
         self.search_var.trace_add("write", self._on_search)
+        top = ttk.Frame(left, style="Side.TFrame")
+        top.pack(fill="x", pady=(0, 4))
+        ttk.Label(top, text="Встречи", style="Side.H2.TLabel").pack(side="left", padx=(8, 6))
+        self.list_count = ttk.Label(top, style="Side.Small.TLabel")
+        self.list_count.pack(side="left")
+        self.add_btn = ttk.Button(top, text="＋ Добавить файл", width=0, style="Add.Side.TButton", command=self.add_files)
+        self.add_btn.pack(side="right")
+        self.chat_all_btn = ttk.Button(left, text="Чат по всем встречам", style="Side.TButton", compound="left",
+                                       command=self.open_all_chat)
+        self.chat_all_btn.pack(side="bottom", fill="x", pady=(10, 0))
+        self.update_btn = ttk.Button(left, style="Side.TButton", command=self.install_found_update)
         self.records_tree = widgets.MeetingList(left, pal, on_select=self.on_meeting_selected,
                                                 on_open=lambda _i: self.open_protocol())
+        self.records_tree.canvas.bind("<Escape>", lambda e: self.clear_search() if self.search_query() else None)
         self.records_tree.pack(fill="both", expand=True)
-        self.list_hint = ttk.Label(left, text="", style="Side.Small.TLabel", wraplength=330, justify="left")
-        self.list_hint.pack(fill="x", pady=(6, 0))
-        ttk.Button(left, text="💬 Чат по всем встречам", command=self.open_all_chat).pack(fill="x", pady=(6, 0))
 
         # Справа — встреча
-        right = ttk.Frame(body, padding=(16, 12, 18, 12))
-        body.add(right, weight=1)
+        right = self.reader = ttk.Frame(workspace, padding=(18, 14, 20, 16))
+        right.bind("<Configure>", self._reader_width)
+        right.pack(fill="both", expand=True)
         self.detail = ttk.Frame(right)
         head = ttk.Frame(self.detail)
         head.pack(fill="x")
-        self.d_title = ttk.Label(head, text="", style="H2.TLabel", justify="left")
-        self.d_title.pack(anchor="w", fill="x")
-        self.d_meta = ttk.Label(head, text="", style="Muted.TLabel", justify="left")
-        self.d_meta.pack(anchor="w", fill="x", pady=(2, 0))
-        self.d_desc = ttk.Label(head, text="", justify="left")
-        self.d_desc.pack(anchor="w", fill="x", pady=(4, 0))
+        head.columnconfigure(0, weight=1)
+        title = ttk.Frame(head)
+        title.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.d_title = ttk.Label(title, text="", style="Meeting.TLabel", justify="left", cursor="hand2")
+        self.d_title.pack(side="left")
+        self.d_title.bind("<Button-1>", lambda _e: self.edit_details(self.selected))
+        self.edit_icon = ttk.Label(title, text="✎", style="Muted.TLabel", cursor="hand2")
+        self.edit_icon.pack(side="left", padx=6)
+        self.edit_icon.bind("<Button-1>", lambda _e: self.edit_details(self.selected))
+        root.bind("<F2>", lambda _e: self.selected and self.edit_details(self.selected))
+        self._full_title = self._full_desc = ""
+        title.bind("<Configure>", self._fit_heading)
+        meta = ttk.Frame(head)
+        meta.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.d_meta = ttk.Label(meta, text="", style="Muted.TLabel", justify="left", compound="left")
+        self.d_desc = ttk.Label(head, text="", justify="left", cursor="hand2")
+        self.d_desc.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.d_desc.bind("<Button-1>", lambda _e: self.edit_details(self.selected))
+        self.d_meta.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(100, e.width - round(28 * k))))
         btns = ttk.Frame(head)
-        btns.pack(anchor="w", pady=(10, 0))
-        self.proto_btn = ttk.Button(btns, text="Протокол (Word)", command=self.open_protocol)
+        btns.grid(row=0, column=1, sticky="ne")
+        self.proto_btn = ttk.Button(btns, text="Протокол Word", width=0, compound="left",
+                                    style="Export.TButton", command=self.open_protocol)
         self.proto_btn.pack(side="left")
-        self.edit_btn = ttk.Button(btns, text="✎ Название", command=lambda: self.edit_details(self.selected))
-        self.edit_btn.pack(side="left", padx=(6, 0))
-        self.conf_btn = ttk.Button(btns, text="🔒 Конфиденциально",
-                                   command=lambda: self.toggle_confidential(self.selected))
-        self.conf_btn.pack(side="left", padx=(6, 0))
-        self.more_btn = ttk.Menubutton(btns, text="Ещё", width=6)
+        self.confidential = tk.BooleanVar()
+        self.conf_btn = ttk.Checkbutton(meta, text="Конфиденциально", variable=self.confidential, style="Private.TCheckbutton",
+                                        command=self._toggle_private)
+        self.conf_btn.pack(side="right", anchor="n", padx=(10, 0))
+        self.d_meta.pack(side="left", fill="x", expand=True)
+        self.more_btn = ttk.Menubutton(btns, text="Ещё", style="Tool.TMenubutton", width=0)
         self.more_btn.pack(side="left", padx=(6, 0))
         self.more_menu = tk.Menu(self.more_btn, tearoff=False)
         self.more_btn["menu"] = self.more_menu
-        widgets.flowify(btns)                    # узкое окно — кнопки переносятся, а не уходят за край
 
         # Проигрыватель
         self.pbar = ttk.Frame(head)
-        self.pbar.pack(fill="x", pady=(10, 0))
+        self.pbar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.play_btn = ttk.Button(self.pbar, text="▶", width=3, style="Accent.TButton",
                                    command=self.play_selected_record)
         self.play_btn.pack(side="left")
         self.p_time = ttk.Label(self.pbar, text="0:00 / 0:00", style="Muted.TLabel", width=15, anchor="e")
         self.p_time.pack(side="right")
-        self.p_scale = ttk.Scale(self.pbar, from_=0, to=1, orient="horizontal")
+        self.p_scale = ttk.Scale(self.pbar, from_=0, to=1, orient="horizontal", style="Player.Horizontal.TScale")
         self.p_scale.pack(side="left", fill="x", expand=True, padx=10)
         self.p_scale.bind("<ButtonPress-1>", lambda _e: setattr(self, "_p_drag", True))
         self.p_scale.bind("<ButtonRelease-1>", self._player_seek_release)
         self.p_scale.configure(command=self._player_scale_moved)
-        self.p_note = ttk.Label(self.pbar, text="", style="Small.TLabel")
         self.player = None
         self._p_drag = False
         self._p_job = None
         self._segments = []
-
-        def rewrap(event):
-            for lbl in (self.d_title, self.d_meta, self.d_desc):
-                lbl.configure(wraplength=max(200, event.width - 8))
-        head.bind("<Configure>", rewrap)
 
         self.action_bar = tk.Frame(self.detail, bg=pal["select"], padx=14, pady=10)
         self.action_text = tk.Label(self.action_bar, text="", bg=pal["select"], fg=pal["select_fg"],
@@ -215,91 +293,173 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.action_btn = ttk.Button(self.action_bar, text="", style="Accent.TButton")
         self.action_btn.pack(side="right")
 
-        self.detail_nb = ttk.Notebook(self.detail)
-        self.detail_nb.pack(fill="both", expand=True, pady=(12, 0))
+        self.detail_nb = ttk.Notebook(self.detail, style="Meeting.TNotebook")
+        self.detail_nb.pack(fill="both", expand=True, pady=(10, 0))
         self.sum_text = self._text_tab(self.detail_nb, "Итоги")
-        tasks = ttk.Frame(self.detail_nb, padding=(0, 8, 0, 0))
-        self.detail_nb.add(tasks, text="Задачи")
-        self.task_tree = ttk.Treeview(tasks, columns=("task", "owner", "deadline"), show="headings",
-                                      style="Tasks.Treeview")
-        for col, label, width in (("task", "Задача", 460), ("owner", "Кто", 150), ("deadline", "Срок", 110)):
-            self.task_tree.heading(col, text=label)
-            self.task_tree.column(col, width=width, anchor="w", stretch=col == "task")
-        self.task_tree.pack(fill="both", expand=True)
-        self.tasks_tab = tasks
+        self.task_text = self._text_tab(self.detail_nb, "Задачи")
+        self.tasks_tab = self.task_text.master
         self.tr_text = self._text_tab(self.detail_nb, "Расшифровка")
-        fix_bar = ttk.Frame(self.tr_text.master)
-        fix_bar.pack(side="bottom", fill="x", before=self.tr_text, pady=(0, 6))
-        ttk.Label(fix_bar, text="Неверно определён голос? Щёлкните по реплике (или выделите несколько) →", style="Small.TLabel").pack(
-            side="left")
-        ttk.Button(fix_bar, text="Исправить голос у выделенного…", command=self.fix_selected_voice).pack(
-            side="left", padx=(8, 0))
-        widgets.flowify(fix_bar)
+        self.fix_bar = ttk.Frame(self.tr_text.master)
+        ttk.Button(self.fix_bar, text="Исправить голос…", command=self.fix_selected_voice).pack(side="right")
+        hint = ttk.Label(self.fix_bar, text="Нажмите реплику, чтобы послушать. Для исправления выделите текст.",
+                         style="Small.TLabel", wraplength=300, justify="left")
+        hint.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        hint.bind("<Configure>", lambda e: hint.configure(wraplength=max(100, e.width - 6)))
         self.tr_text.bind("<Button-3>", self._transcript_menu)
+        self.tr_text.tag_bind("playable", "<ButtonRelease-1>", self._play_segment)
+        self.tr_text.tag_bind("playable", "<Enter>", lambda _e: self.tr_text.configure(cursor="hand2"))
+        self.tr_text.tag_bind("playable", "<Leave>", lambda _e: self.tr_text.configure(cursor=""))
         self.build_voices_tab(self.detail_nb)
+        self._set_meeting_images()
         self.build_chat_tab(self.detail_nb)
+        self.detail_nb.bind("<Configure>", self._fit_tabs)
 
-        self.empty = ttk.Frame(right, padding=(10, 60))
+        self.empty = ttk.Frame(right, padding=(16, 36))
         big = widgets.app_icon(72)
         if big is not None:
             self._icons["big"] = big
             ttk.Label(self.empty, image=big).pack(anchor="w", pady=(0, 16))
-        ttk.Label(self.empty, text="Здесь появятся ваши встречи", style="H2.TLabel").pack(anchor="w")
-        ttk.Label(self.empty, style="Muted.TLabel", wraplength=560, justify="left", text=(
-            "Meeting Hub сам замечает онлайн-встречу в Chrome, Zoom, Teams, Телемосте и других, записывает её, "
-            "расшифровывает на этом компьютере и готовит итоги: резюме, решения, задачи и протокол.\n\n"
-            "Ничего нажимать не нужно. Если встреча не началась сама — кнопка «Записать» вверху.")
-                  ).pack(anchor="w", pady=(8, 0))
+        self.empty_title = ttk.Label(self.empty, style="H2.TLabel")
+        self.empty_title.pack(anchor="w")
+        self.empty_hint = ttk.Label(self.empty, style="Muted.TLabel", wraplength=420, justify="left")
+        self.empty_hint.pack(fill="x", pady=(8, 16))
+        self.empty_hint.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(100, min(520, e.width - 4))))
+        self.empty_action = ttk.Button(self.empty)
+        self.empty_action.pack(anchor="w")
+        self._appearance = None
         self.selected = None
         self.refresh_records()
 
     def _text_tab(self, nb, title):
-        frame = ttk.Frame(nb, padding=(0, 8, 0, 0))
-        nb.add(frame, text=title)
-        text = tk.Text(frame)
-        theme.text_style(text, self.pal)
-        sb = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
-        text.configure(yscrollcommand=sb.set, state="disabled")
-        text.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        return text
+        frame = ttk.Frame(nb, style="Paper.TFrame", padding=8)
+        nb.add(frame, text=title, padding=(0, 8, 0, 0))
+        return widgets.document(frame, self.pal)
+
+    def _set_meeting_images(self):
+        self._tab_images, self._section_images, self._tools = widgets.meeting_images(self.root, self.pal)
+        for widget, name in ((self.search_icon, "search"), (self.chat_all_btn, "chat"), (self.d_meta, "calendar"),
+                             (self.settings_btn, "settings"), (self.edit_icon, "edit"), (self.proto_btn, "export")):
+            widget.configure(image=self._tools.get(name, ""))
+        self.read_btn.configure(image="" if self.reading else self._tools.get("book", ""))
+
+    def _fit_tabs(self, _e=None):
+        """На небольшом экране оставляем место всем пяти подписям."""
+        nb = self.detail_nb
+        wide = nb.winfo_width() >= round(620 * theme.ui_scale(nb))
+        if wide != getattr(self, "_wide_heading", None):
+            self._wide_heading = wide
+            self.d_title.configure(style="Meeting.TLabel" if wide else "Compact.Meeting.TLabel")
+            self.proto_btn.configure(text="Протокол Word" if wide else "В Word")
+            self._fit_heading()
+        images = self._tab_images if wide and self.pal["relief"] == "flat" else ()
+        if images != getattr(self, "_visible_icons", None):
+            self._visible_icons = images
+            for i, tab in enumerate(nb.tabs()):
+                nb.tab(tab, image=images[i] if images else "", compound="left")
+
+    def _fit_heading(self, _e=None):
+        """Длинные названия и описания можно целиком открыть щелчком или по F2."""
+        style = ttk.Style(self.root)
+        for widget, value, space in ((self.d_title, self._full_title, round(32 * theme.ui_scale(self.root))),
+                                     (self.d_desc, self._full_desc, 6)):
+            font = tkfont.Font(font=style.lookup(widget["style"] or "TLabel", "font"))
+            width = max(80, widget.master.winfo_width() - space)
+            widget.configure(text=widgets.fit_line(value, font, width))
+
+    def _reader_width(self, _e=None):
+        if self.reading:
+            # На широком мониторе не растягиваем строку на всю ширину.
+            inset = max(16, (self.reader.winfo_width() - round(950 * theme.ui_scale(self.root))) // 2)
+            self.reader.configure(padding=(inset, 14, inset, 16))
+
+    def toggle_reading(self, _e=None):
+        """Скрыть список, не пересоздавая встречу. При возврате восстановить ширину панели."""
+        if self.reading:
+            self.reading = False
+            self.reader.configure(padding=(18, 14, 20, 16))
+            self.body.insert(0, self.sidebar, weight=0)
+            self.body.sashpos(0, self._list_width)
+            self.read_btn.configure(text="Режим чтения", image=self._tools.get("book", ""))
+        elif self.selected:
+            self.reading = True
+            self._list_width = self.body.sashpos(0)
+            self.body.forget(self.sidebar)
+            self.read_btn.configure(text="←  К списку", image="")
+            if self.root.focus_get() in (self.search_entry, self.records_tree.canvas):
+                self.detail_nb.focus_set()
+
+    def _exit_reading(self, _e=None):
+        if self.reading:
+            self.toggle_reading()
+
+    def _toggle_private(self):
+        try:
+            self.toggle_confidential(self.selected)
+        finally:
+            # При ошибке записи или обязательной пометке по словарю показываем реальное состояние.
+            self.confidential.set(bool(self.selected and self.is_confidential(self.selected)))
 
     # ------------------------------------------------------------------
     # Поиск
     # ------------------------------------------------------------------
-    def _search_placeholder(self, show):
-        if show and not self.search_var.get():
-            self._placeholder = True
-            self._entry_style("Placeholder.TEntry")
-            self.search_var.set(SEARCH_HINT)
-        elif not show and getattr(self, "_placeholder", False):
-            self._placeholder = False
-            self.search_var.set("")
-            self._entry_style("TEntry")
+    def _search_shortcut(self, event):
+        # В Windows физическая клавиша F (VK_F) работает и в русской раскладке.
+        if (event.keysym.lower() == "f" or (widgets.is_windows() and event.keycode == 0x46)) and not event.state & 8:
+            return self.focus_search()
 
-    def _entry_style(self, style):
-        try:
-            if style != "TEntry":
-                st = ttk.Style(self.root)
-                st.configure(style, foreground=self.pal["faint"])
-                st.map(style, foreground=[("!disabled", self.pal["faint"])])
-            self.search_entry.configure(style=style)
-        except tk.TclError:
-            pass
+    def focus_search(self, _e=None):
+        self._exit_reading()
+        self.search_entry.focus_set()
+        self._search_placeholder(False)
+        self.search_entry.selection_range(0, "end")
+        return "break"
+
+    def clear_search(self, _e=None):
+        self.focus_search()
+        self.search_var.set("")
+        self.refresh_records()
+        return "break"
+
+    def _open_result(self, _e=None):
+        if self._search_job is not None:
+            self.refresh_records()
+        if self.selected:
+            self.records_tree.canvas.focus_set()
+            if self.search_query():
+                for text in (self.sum_text, self.task_text, self.tr_text):
+                    matches = text.tag_nextrange("found", "1.0")
+                    if matches:
+                        self.detail_nb.select(text.master)
+                        text.see(matches[0])
+                        break
+        return "break"
+
+    def _search_placeholder(self, show):
+        # Подсказки — поверх пустого поля, в запрос и буфер обмена они не попадают.
+        if show and not self.search_var.get():
+            k = theme.ui_scale(self.root)
+            self.search_hint.place(x=round(34 * k), rely=.5, anchor="w")
+            self.search_key.place(x=-round(12 * k), relx=1, rely=.5, anchor="e")
+        else:
+            self.search_hint.place_forget()
+            self.search_key.place_forget()
 
     def show_update_button(self, version):
         self.update_btn.config(text=f"⬆  Обновить до {version}")
-        self.update_btn.pack(side="right", padx=(0, 8), before=self.rec_btn)
+        self.update_btn.pack(side="bottom", fill="x", before=self.records_tree, pady=(10, 0))
 
     def hide_update_button(self):
         self.update_btn.pack_forget()
 
     def search_query(self):
-        return "" if getattr(self, "_placeholder", False) else self.search_var.get().strip()
+        return self.search_var.get().strip()
 
     def _on_search(self, *_):
-        if getattr(self, "_placeholder", False):
-            return
+        self._search_placeholder(self.root.focus_get() != self.search_entry)
+        if self.search_var.get():
+            self.clear_btn.pack(side="right", before=self.search_entry, padx=(6, 0))
+        else:
+            self.clear_btn.pack_forget()
         if self._search_job is not None:
             self.root.after_cancel(self._search_job)
         self._search_job = self.root.after(300, self.refresh_records)
@@ -307,7 +467,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     # ------------------------------------------------------------------
     # Список встреч
     # ------------------------------------------------------------------
-    SHORT = {"done": "итоги", "text": "текст", "audio": "аудио", "error": "ошибка"}
+    SHORT = {"done": "Итоги", "text": "Текст", "audio": "Аудио", "error": "Ошибка"}
 
     @staticmethod
     def busy_chip(state):
@@ -344,28 +504,30 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     def refresh_records(self):
         if not hasattr(self, "records_tree"):
             return
-        self._search_job = None
+        if self._search_job is not None:
+            self.root.after_cancel(self._search_job)
+            self._search_job = None
         query = self.search_query()
         hits = daily.search_hits(self.rec_folder, query) if query else None
-        items = [i for i in rec_mod.list_recordings(self.rec_folder)
-                 if hits is None or i["path"].stem in hits]
+        items = rec_mod.list_recordings(self.rec_folder)
         rows = []
         words = self.privacy_words()
         for it in items:
             stem = it["path"].stem
+            if hits is not None and stem not in hits:
+                continue
             state, key = self.meeting_state(it)
             chip = self.SHORT.get(key) or self.busy_chip(state)
             info = " · ".join(x for x in (clock(stem), dur_text(it.get("duration_sec"))) if x)
             if hits is not None and hits.get(stem, {}).get("snippet"):
                 info = hits[stem]["snippet"]                 # где именно нашлось
             lock = "🔒 " if privacy.is_confidential(it, words) else ""
-            short = re.sub(r"\s*·\s*\d{2}\.\d{2}\.\d{4}$", "", meeting_title(it))   # дата и так в заголовке дня
+            short = re.sub(r"\s*·\s*\d{2}\.\d{2}\.\d{4}$", "", display_title(it))   # дата уже есть в заголовке дня
             rows.append({"day": day_label(stem), "iid": str(it["path"]), "title": lock + (short or meeting_title(it)),
                          "info": info, "chip": chip, "key": key})
         lst = self.records_tree
         lst.set_rows(rows)
-        if hasattr(self, "tr_text"):
-            self._highlight_search()
+        self.list_count.config(text=f"{len(rows)} из {len(items)}" if query else str(len(rows)))
         sel = str(self.selected) if self.selected is not None else None
         if sel is None or not lst.exists(sel):
             last = str(self.rec_folder / (str(self.settings.get("last_selected", "")) + ".wav"))
@@ -373,10 +535,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.selected = Path(sel) if sel else None
         if sel:
             lst.select(sel)
-        if query:
-            self.list_hint.config(text=f"Найдено встреч: {len(rows)}" if rows else "Ничего не найдено")
-        else:
-            self.list_hint.config(text="" if rows else "Встреч пока нет")
+        self.read_btn.state(["!disabled"] if sel else ["disabled"])
         self.show_meeting(self.selected)
 
     def meeting_rows(self):
@@ -397,7 +556,18 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     # ------------------------------------------------------------------
     def show_meeting(self, wav, force=False):
         if wav is None:
+            self._exit_reading()
+            self._player_show(None, {})
             self.detail.pack_forget()
+            if self.search_query():
+                self.empty_title.config(text="Встречи не найдены")
+                self.empty_hint.config(text="Проверьте написание или попробуйте меньше слов.")
+                self.empty_action.config(text="Сбросить поиск", command=self.clear_search)
+            else:
+                self.empty_title.config(text="Здесь появятся ваши встречи")
+                self.empty_hint.config(text="Начните запись кнопкой «Записать» или добавьте готовый аудио- "
+                                       "или видеофайл. Автоматическую запись можно настроить в разделе «Основные».")
+                self.empty_action.config(text="Добавить файл", command=self.add_files)
             self.empty.pack(fill="both", expand=True)
             self._shown = None
             return
@@ -412,22 +582,24 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         tr_mtime = self._mtime(tr_mod.output_paths(wav)[1])
         signature = (str(wav), state, summary_mtime, tr_mtime, self._mtime(wav.with_suffix(".json")))
         if not force and signature == getattr(self, "_shown", None):
+            if self.search_query() != self._highlighted_query:
+                self._highlight_search()
             return
         self._shown = signature
         stem = wav.stem
-        self.d_title.config(text=meeting_title(item))
+        self._full_title = display_title(item)
         when = f"{day_label(stem)}, {clock(stem)}" if clock(stem) else stem
         parts = [when, dur_text(meta.get("duration_sec"))]
-        if meta.get("meeting") and meta.get("window") and meta["meeting"] not in meta["window"]:
+        if meta.get("meeting") and meta["meeting"] not in self._full_title:
             parts.append(meta["meeting"])
         if meta.get("audio_deleted") or not wav.exists():
-            parts.append("аудио удалено")
+            parts.append("аудио удалено" if meta.get("audio_deleted") else "нет аудио")
         closed = self.is_confidential(wav)
-        self.conf_btn.config(text="🔓 Снять «Конфиденциально»" if closed else "🔒 Конфиденциально")
+        self.confidential.set(closed)
         if meta.get("metadata_error"):
             parts.append("🔒 Описание не читается: только локальная обработка")
         elif closed:
-            parts.append("🔒 Конфиденциально: только локальная обработка")
+            parts.append("🔒 только локальная обработка")
         if meta.get("status") == "partial":
             parts.append("Запись с пропусками: " + "; ".join(meta.get("errors", [])))
         elif meta.get("status") == "failed":
@@ -436,50 +608,45 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if sent:
             parts.append("☁ обработано в облаке: " + ", ".join(sent))
         self.d_meta.config(text=" · ".join(p for p in parts if p))
-        desc = (meta.get("description") or "").strip()
-        self.d_desc.config(text=desc)
-        if desc:
-            self.d_desc.pack(anchor="w", fill="x", pady=(4, 0))
+        self._full_desc = (meta.get("description") or "").strip()
+        self._fit_heading()
+        if self._full_desc:
+            self.d_desc.grid()
         else:
-            self.d_desc.pack_forget()
+            self.d_desc.grid_remove()
         self._player_show(wav, meta)
         self.proto_btn.state(["!disabled"] if tr_mod.has_transcript(wav) or self.summary_path(wav).exists()
                              else ["disabled"])
         self._fill_more_menu(wav)
         self._fill_action(wav, state, key)
         result = read_json(self.summary_path(wav))
-        self._render_summary(result, wav, key)
-        self._render_tasks(result)
+        tasks = [t for t in (result or {}).get("tasks") or [] if isinstance(t, dict)]
+        self._render_summary(result, tasks, key)
+        self._render_tasks(tasks, bool(result))
         self._render_transcript(wav)
         self._highlight_search()
         self.render_voices(wav)
         self.render_chat()
 
     def _highlight_search(self):
-        """Подсветить слова запроса в итогах и расшифровке открытой встречи; расшифровка прокручивается к первому."""
-        query = self.search_query()
-        for text in (self.sum_text, self.tr_text):
+        """Подсветить совпадения во всех документах встречи, не перезагружая их при вводе."""
+        query = self._highlighted_query = self.search_query()
+        for text in (self.sum_text, self.task_text, self.tr_text):
             text.tag_remove("found", "1.0", "end")
-        if not query:
-            return
-        first = None
-        for text in (self.sum_text, self.tr_text):
-            text.configure(state="normal")
             for pat in daily._patterns(query):
                 idx = "1.0"
                 while True:
                     idx = text.search(pat, idx, stopindex="end", nocase=True)
                     if not idx:
                         break
-                    end = text.index(f"{idx}+{len(pat)}c wordend")
+                    end = text.index(f"{idx}+{len(pat) - 1}c wordend")
                     text.tag_add("found", idx, end)
-                    if text is self.tr_text and (first is None or text.compare(idx, "<", first)):
-                        first = idx
                     idx = end
             text.tag_raise("found")
-            text.configure(state="disabled")
-        if first:
-            self.tr_text.see(first)
+            text.tag_raise("sel")
+            first = text.tag_nextrange("found", "1.0")
+            if first:
+                text.see(first[0])
 
     @staticmethod
     def _mtime(path):
@@ -528,7 +695,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         m = self.more_menu
         m.delete(0, "end")
         has_text = tr_mod.has_transcript(wav)
-        m.add_command(label="Изменить название и описание…", command=lambda: self.edit_details(wav))
+        m.add_command(label="Изменить название и описание…", accelerator="F2", command=lambda: self.edit_details(wav))
+        if self.summary_path(wav).exists():
+            m.add_command(label="Копировать итоги", command=lambda: self._copy_document(self.sum_text))
+        if has_text:
+            m.add_command(label="Копировать расшифровку", command=lambda: self._copy_document(self.tr_text))
+        m.add_separator()
         if has_text:
             m.add_command(label="Подготовить итоги заново", command=lambda: self.request_summary(wav, rerun=True))
         if wav.exists():
@@ -551,73 +723,98 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     # ------------------------------------------------------------------
     # Содержимое вкладок
     # ------------------------------------------------------------------
+    def _copy_document(self, widget):
+        body = widget.get("1.0", "end-1c").strip()
+        if body:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(body)
+
     @staticmethod
-    def _write(text, chunks):
+    def _write(text, chunks, icons=None):
         text.configure(state="normal")
         text.delete("1.0", "end")
         for chunk, tags in chunks:
+            if icons and tags and tags[-1] in icons:
+                # Изображение исключается из копируемого текста и перекрашивается без его перезаписи.
+                name = tags[-1]
+                text.image_create("end", image=icons[name], name=name)
+                text.tag_add(tags[0], name)
             text.insert("end", chunk, tags)
         text.configure(state="disabled")
         text.yview_moveto(0)
 
-    def _render_summary(self, result, wav, key):
+    def _render_summary(self, result, tasks, key):
         if not result:
             hint = {"busy": "Итоги появятся здесь, когда встреча будет обработана.",
                     "text": "Нажмите «Подготовить итоги» — резюме, решения и задачи появятся здесь.",
                     "audio": "Сначала встречу нужно расшифровать."}.get(key, "Итогов нет.")
             self._write(self.sum_text, [(hint, ("muted",))])
-            self.detail_nb.tab(self.tasks_tab, text="Задачи")
             return
         out = []
-        decisions = [d for d in result.get("decisions") or [] if isinstance(d, dict)]
-        tasks = [t for t in result.get("tasks") or [] if isinstance(t, dict)]
-        questions = [q for q in result.get("open_questions") or [] if isinstance(q, dict)]
 
-        def plural(n, one, few, many):
-            return one if n % 10 == 1 and n % 100 != 11 else few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
-        chips = [(f" {len(decisions)} {plural(len(decisions), 'решение', 'решения', 'решений')} ", "chip_ok"),
-                 (f" {len(tasks)} {plural(len(tasks), 'задача', 'задачи', 'задач')} ", "chip_meet"),
-                 (f" {len(questions)} {plural(len(questions), 'вопрос', 'вопроса', 'вопросов')} ", "chip_busy")]
-        for i, (txt, tag) in enumerate(chips):
-            out.append((txt, (tag, "chips")))
-            out.append(("   " if i < len(chips) - 1 else "\n", ("chips",)))
-
-        def section(title, lines):
+        def section(title, lines, icon):
             if not lines:
                 return
-            out.append((title + "\n", ("h",)))
+            out.append((title + "\n", ("h" if out else "first_h", icon)))
             for line in lines:
-                out.append(("•  " + line + "\n", ("bullet",)))
-        section("Резюме", [str(x) for x in result.get("summary") or []] or ["Резюме не сформировано."])
-        section("Решения", [str(d.get("text", "")) for d in result.get("decisions") or [] if isinstance(d, dict)])
+                out.append(("•\t", ("bullet", "marker")))
+                out.append((line + "\n", ("bullet",)))
+        section("Резюме", [str(x) for x in result.get("summary") or []] or ["Резюме не сформировано."], "notes")
+        section("Решения", [str(d.get("text", "")) for d in result.get("decisions") or []
+                            if isinstance(d, dict)], "decision")
+        if tasks:
+            out.append(("Задачи\n", ("h", "tasks")))
+            for i, task in enumerate(tasks, 1):
+                out.append((f"{i}.\t", ("bullet", "marker")))
+                out.append((str(task.get("task") or "Без названия") + "\n", ("bullet", "assignment")))
+                out.extend(task_details(task))
         section("Открытые вопросы", [str(q.get("question", "")) for q in result.get("open_questions") or []
-                                     if isinstance(q, dict)])
+                                      if isinstance(q, dict)], "question")
         section("Проверьте", [f"{u.get('text', '')} — {u.get('reason', '')}".strip(" —")
-                              for u in result.get("uncertain_fragments") or [] if isinstance(u, dict)])
-        out.append(("Итоги подготовлены ИИ по расшифровке речи — возможны ошибки, проверьте важное.", ("note",)))
-        self._write(self.sum_text, out)
+                              for u in result.get("uncertain_fragments") or [] if isinstance(u, dict)], "review")
+        out.append(("Итоги составил ИИ. Сверьте важные детали с расшифровкой.", ("note", "info")))
+        self._write(self.sum_text, out, self._section_images)
 
-    def _render_tasks(self, result):
-        tree = self.task_tree
-        tree.delete(*tree.get_children())
-        tasks = [t for t in (result or {}).get("tasks") or [] if isinstance(t, dict)]
-        for i, t in enumerate(tasks):
-            tree.insert("", "end", iid=str(i), values=(t.get("task", ""), t.get("owner") or "—",
-                                                        t.get("deadline") or "—"))
+    def _render_tasks(self, tasks, has_summary):
+        """Переносим длинные поручения и сроки по словам, как в итогах."""
+        out = []
+        if not tasks:
+            hint = "В итогах этой встречи нет задач." if has_summary else "Задачи появятся после подготовки итогов."
+            out.append((hint, ("muted",)))
+        for i, task in enumerate(tasks, 1):
+            out.append((f"{i}.\t", ("task", "marker")))
+            out.append((str(task.get("task") or "Без названия") + "\n", ("task",)))
+            out.extend(task_details(task))
+            if task.get("evidence"):
+                out.append((f"«{task['evidence']}»\n", ("details",)))
+        self._write(self.task_text, out)
         self.detail_nb.tab(self.tasks_tab, text=f"Задачи  {len(tasks)}" if tasks else "Задачи")
 
-    def _transcript_menu(self, event):
-        """Правая кнопка по расшифровке: исправить голос у выделенных реплик."""
+    def _segment_at(self, event):
         idx = self.tr_text.index(f"@{event.x},{event.y}")
         for tag in self.tr_text.tag_names(idx):
             if tag.startswith("seg") and tag[3:].isdigit():
-                self._last_seg = int(tag[3:])            # правая кнопка по реплике — она и исправляется
+                return int(tag[3:])
+
+    def _play_segment(self, event):
+        self._last_seg = self._segment_at(event)
+        if self._last_seg is not None and not self.tr_text.tag_ranges("sel"):
+            self.play_from(self._segments[self._last_seg][0])
+
+    def _transcript_menu(self, event):
+        """Правая кнопка по расшифровке: исправить голос у выделенных реплик."""
+        self._last_seg = self._segment_at(event)
         menu = tk.Menu(self.tr_text, tearoff=False)
-        menu.add_command(label="Исправить голос у выделенного…", command=self.fix_selected_voice)
+        if self.tr_text.tag_ranges("sel"):
+            menu.add_command(label="Копировать", command=lambda: self.tr_text.event_generate("<<Copy>>"))
+        menu.add_command(label="Копировать расшифровку", command=lambda: self._copy_document(self.tr_text))
+        if self.selected and self.selected.exists():
+            menu.add_command(label="Исправить голос у выделенного…", command=self.fix_selected_voice)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+            menu.destroy()
 
     def _render_transcript(self, wav):
         data = read_json(tr_mod.output_paths(wav)[1]) or {}
@@ -628,6 +825,9 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 text.tag_delete(tag)
         self._segments = []
         self._last_seg = None
+        self._now_tag = None
+        text.configure(cursor="")
+        self.fix_bar.pack_forget()
         if not segs:
             self._write(text, [("Расшифровки пока нет.", ("muted",))])
             return
@@ -635,19 +835,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         for i, s in enumerate(segs):
             tag = f"seg{i}"
             me = s.get("speaker") == tr_mod.SPEAKERS[0]
-            out.append((tr_mod.stamp(s.get("start", 0)) + "   ", ("time", tag)))
+            out.append((tr_mod.stamp(s.get("start", 0)) + "\t", ("time", tag)))
             out.append((s.get("speaker", "") + "\n", ("me" if me else "they", tag)))
-            out.append((s.get("text", "") + "\n\n", (tag,)))
+            out.append((s.get("text", "") + "\n", ("speech", tag)))
             self._segments.append((float(s.get("start", 0)), float(s.get("end", 0)), tag))
         self._write(text, out)
         if wav.exists():
-            for i, (start, _end, tag) in enumerate(self._segments):
-                text.tag_bind(tag, "<ButtonRelease-1>",
-                              lambda _e, t=start, i=i: (setattr(self, "_last_seg", i),
-                                                        None if text.tag_ranges("sel") else self.play_from(t)))
-                text.tag_bind(tag, "<Enter>", lambda _e: text.configure(cursor="hand2"))
-                text.tag_bind(tag, "<Leave>", lambda _e: text.configure(cursor=""))
-            self._now_tag = None
+            self.fix_bar.pack(side="bottom", fill="x", before=text, pady=(6, 0))
+            text.tag_add("playable", "1.0", "end-1c")
 
     # ------------------------------------------------------------------
     # Проигрыватель
@@ -659,20 +854,17 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     def _player_show(self, wav, meta):
         p = self.player
-        if p is not None and p.path is not None and p.path != wav:
+        available = wav is not None and wav.exists()
+        if p is not None and p.path is not None and (p.path != wav or not available):
+            if self._p_job is not None:
+                self.root.after_cancel(self._p_job)
+                self._p_job = None
             p.stop()
             p.path = None
-        if not wav.exists():
-            for w in (self.play_btn, self.p_scale, self.p_time):
-                w.pack_forget()
-            self.p_note.config(text="Аудио удалено по сроку хранения — текст и итоги сохранены.")
-            self.p_note.pack(side="left")
+        if not available:
+            self.pbar.grid_remove()
             return
-        self.p_note.pack_forget()
-        if not self.play_btn.winfo_ismapped():
-            self.play_btn.pack(side="left")
-            self.p_time.pack(side="right")
-            self.p_scale.pack(side="left", fill="x", expand=True, padx=10)
+        self.pbar.grid()
         if p is None or p.path != wav:
             dur = float(meta.get("duration_sec") or 0)
             self.p_scale.configure(to=max(dur, 1))
@@ -718,12 +910,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self._player_update()
 
     def _player_failed(self, wav, err):
-        """Без перехода в другие программы: причину показываем прямо под проигрывателем."""
+        """Показать причину ошибки воспроизведения и сохранить её в журнале."""
         self.log.warning("player failed for %s: %s", wav.name, err)
         self._journal_note("Прослушивание не удалось", str(err)[:300], "user")
         self.play_btn.config(text="▶")
-        self.p_note.config(text="Звук не воспроизводится: " + str(err)[:160]
-                           + ". Проверьте динамики; если стоит Kaspersky — добавьте Meeting Hub в доверенные.")
         self.last_event_text = "Звук не воспроизводится — подробности в журнале"
         self.refresh_status()
         messagebox.showwarning("Прослушивание", "Не удалось воспроизвести запись.\n\n" + str(err)
@@ -838,7 +1028,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             return
         if not messagebox.askyesno(
                 "Удалить встречу",
-                f"Удалить встречу «{self.d_title.cget('text')}» вместе с записью, расшифровкой и итогами?\n\n"
+                f"Удалить встречу «{self._full_title}» вместе с записью, расшифровкой и итогами?\n\n"
                 f"Файлов: {len(files)}. Восстановить будет нельзя.", icon="warning", parent=self.root):
             return
         tq = getattr(self, "tq", None)
@@ -969,8 +1159,9 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 if wav.with_name(wav.stem + ext).exists():
                     self.make_protocol(wav)
                     break
+            # Новое название может уже не подходить под фильтр поиска.
+            self._shown = None
             self.refresh_records()
-            self.show_meeting(wav, force=True)
 
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=(14, 0))
@@ -1044,39 +1235,62 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.records_tree.select(str(target))
             self.show_meeting(self.selected, force=True)
 
+    def _fit_status(self, _e=None):
+        """Если фоновой задаче тесно между статусом и кнопками, выводим её под ними."""
+        width = self._header.winfo_width()
+        if not self.reading:
+            compact = width < round(660 * theme.ui_scale(self.root)) and self.status.winfo_reqwidth() > width / 3
+            label = "Чтение" if compact else "Режим чтения"
+            if self.read_btn.cget("text") != label:
+                self.read_btn.configure(text=label)
+        if not self.work.winfo_manager():
+            return
+        needed = sum(w.winfo_reqwidth() for w in self._header.winfo_children()) + 74  # поля и зазоры
+        side = self.work.pack_info()["side"]
+        if needed > width and side != "bottom":
+            self.work.pack(side="bottom", anchor="w", before=self.settings_btn, padx=0)
+        elif needed <= width and side != "left":
+            self.work.pack(side="left", after=self.status, padx=(8, 0))
+
     def refresh_status(self):
         text, kind = self.status_view()
         bg, fg = self.pal["pill"][kind]
         work = self.work_view()
         try:
-            self.status.set(text, bg, fg, outer=self.pal["bg"])
+            self.status.set(text, bg, fg, outer=self.pal["bg"], dot=kind == "ok")
             if work:
                 wb, wf = self.pal["pill"]["busy"]
                 self.work.set(work, wb, wf, outer=self.pal["bg"])
-                if not self.work.winfo_ismapped():
-                    self.work.pack(side="left", padx=(8, 0), after=self.status)
-            elif self.work.winfo_ismapped():
+                if not self.work.winfo_manager():
+                    self.work.pack(side="left", padx=(8, 0))
+            elif self.work.winfo_manager():
                 self.work.pack_forget()
             self.rec_btn.config(text="■  Остановить" if self.recorder is not None else "●  Записать")
+            self._fit_status()
             if self.recorder is not None:
-                self.mute_btn.config(text="🎙 Вкл. микрофон" if self.recorder.mic_muted else "🔇 Микрофон")
-                self.sysmute_btn.config(text="🔊 Вкл. звук ПК" if self.recorder.system_muted else "🔇 Звук ПК")
-                self.confrec_btn.config(text="🔓 Не конфи" if self.recorder.confidential else "🔒 Конфи")
-                if not self.mute_btn.winfo_ismapped():
-                    self.mute_btn.pack(side="right", padx=(0, 8), before=self.rec_btn)
-                    self.sysmute_btn.pack(side="right", padx=(0, 8), before=self.mute_btn)
-                    self.confrec_btn.pack(side="right", padx=(0, 8), before=self.sysmute_btn)
-            elif self.mute_btn.winfo_ismapped():
-                self.mute_btn.pack_forget()
-                self.sysmute_btn.pack_forget()
-                self.confrec_btn.pack_forget()
+                self._mic_on.set(not self.recorder.mic_muted)
+                self._sys_on.set(not self.recorder.system_muted)
+                self._rec_private.set(self.recorder.confidential)
+                if not self._sources.winfo_manager():
+                    self._sources.pack(anchor="w")
+            elif self._sources.winfo_manager():
+                self._sources.pack_forget()
             sub = self.last_event_text or ""
             if self.detector.in_meeting and getattr(self.detector, "active_reason", ""):
                 sub = " · ".join(filter(None, (self.detector.active_reason, sub)))
-            levels = self.recording_levels_text()
+            levels = self._update_levels()
             if levels:
                 sub = levels + ("   ·   " + sub if sub else "")
-            self.substatus.config(text=sub)
+            if sub:
+                self.substatus.config(text=sub)
+                self.substatus.pack(fill="x", side="bottom", pady=(3 if self.recorder is not None else 0, 0))
+            else:
+                self.substatus.pack_forget()
+            if sub or self.recorder is not None:
+                if not self._activity.winfo_manager():
+                    self._activity.pack(fill="x", after=self._header)
+            elif self._activity.winfo_manager():
+                self._activity.pack_forget()
             if self.tray is not None:
                 tip = text.replace("●", "").strip() + ("\n" + work.replace("⟳", "").strip() if work else "")
                 self.tray.update("Meeting Hub · " + tip)
@@ -1084,23 +1298,22 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             pass
         self.check_recording_health()
 
-    def recording_levels_text(self):
+    def _update_levels(self):
+        """Показываем уровень у соответствующего источника. Проблемы — отдельной строкой."""
         if self.recorder is None:
             return ""
-
-        def bar(v):
-            n = max(0, min(5, int(round(v * 5))))
-            return "▮" * n + "▯" * (5 - n)
         h = self.recorder.health()
         parts = []
-        for name, label in (("mic", "Вы"), ("system", "Собеседники")):
+        for name, control in self._source_controls.items():
             info = h.get(name, {})
+            level = 0
             if info.get("error"):
-                parts.append(f"{label}: ошибка записи")
+                parts.append(f"{control.cget('text')}: ошибка записи")
             elif not info.get("started"):
-                parts.append(f"{label}: подключаю…")
-            else:
-                parts.append(f"{label} {bar(info.get('level', 0.0))}")
+                parts.append(f"{control.cget('text')}: подключаю…")
+            elif control.instate(["selected"]):
+                level = max(0, min(5, round(info.get("level", 0.0) * 5)))
+            control.configure(image=self._level_images[level])
         return "   ".join(parts)
 
     # ------------------------------------------------------------------
@@ -1108,7 +1321,6 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     # ------------------------------------------------------------------
     KEEP_CHOICES = [("всегда", 0), ("7 дней", 7), ("14 дней", 14), ("30 дней", 30), ("90 дней", 90),
                     ("180 дней", 180), ("365 дней", 365)]
-    THEMES = [("как в Windows", "system")] + [(theme.THEMES[k]["label"], k) for k in theme.ORDER]
 
     def open_settings_dialog(self):
         if getattr(self, "settings_win", None) is not None and self.settings_win.winfo_exists():
@@ -1117,10 +1329,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         win = self.settings_win = tk.Toplevel(self.root)
         win.title("Настройки")
         win.transient(self.root)
-        win.geometry(theme.size(win, 660, 640))
-        win.minsize(*(int(v) for v in theme.size(win, 560, 480).split("x")))
+        win.geometry(theme.size(win, 740, 640))
+        win.minsize(*(int(v) for v in theme.size(win, 680, 480).split("x")))
         s = self.settings
-        nb = ttk.Notebook(win)
+        nb = ttk.Notebook(win, style="Settings.TNotebook")
         nb.pack(fill="both", expand=True, padx=14, pady=(14, 0))
 
         canvases = {}
@@ -1136,14 +1348,13 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             nb.add(outer, text=title)
             page_bg = ttk.Style(win).lookup("TFrame", "background") or self.pal["bg"]
             cv = tk.Canvas(outer, highlightthickness=0, bd=0, background=page_bg)
-            sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-            cv.configure(yscrollcommand=sb.set)
-            sb.pack(side="right", fill="y")
             cv.pack(side="left", fill="both", expand=True)
+            widgets.auto_scroll(cv)
             f = ttk.Frame(cv, padding=16)
             wid = cv.create_window((0, 0), window=f, anchor="nw")
             def fit(_e=None):
-                cv.itemconfigure(wid, width=cv.winfo_width(), height=max(f.winfo_reqheight(), cv.winfo_height()))
+                # Высоту определяет содержимое: она меняется и при смене шрифта без изменения окна.
+                cv.itemconfigure(wid, width=cv.winfo_width())
                 cv.configure(scrollregion=cv.bbox("all"))
             f.bind("<Configure>", fit)
             cv.bind("<Configure>", fit)
@@ -1241,22 +1452,23 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 "Пока видно «Дописываю…», оставьте курсор на месте. Для обработки ИИ снимите галочку выше. "
                 "Если ввод прервался, выберите "
                 "«Скопировать последнюю диктовку» в меню значка у часов.")
-        row = ttk.Frame(p); row.pack(anchor="w", pady=(6, 0))
-        ttk.Label(row, text="Оформление").pack(side="left")
-        theme_var = tk.StringVar(value=dict((v, k) for k, v in self.THEMES).get(s.get("theme", "system"),
-                                                                                "как в Windows"))
-        theme_box = ttk.Combobox(row, textvariable=theme_var, values=[k for k, _ in self.THEMES],
-                                 state="readonly", width=16)
-        theme_box.pack(side="left", padx=10)
-        saved_theme = s.get("theme", "system")
 
-        def preview_theme(_e=None):          # тема меняется сразу, «Отмена» вернёт прежнюю
-            self.apply_theme(dict(self.THEMES)[theme_var.get()])
-        theme_box.bind("<<ComboboxSelected>>", preview_theme)
+        # Оформление меняется сразу, но в настройки попадает только при сохранении.
+        saved_theme = s.get("theme") if s.get("theme") in theme.ORDER else "system"
+        saved_size = self.pal["reading_size"]
+
+        def preview_theme():
+            self.apply_theme(appearance.mode.get(), appearance.text_size.get())
+            appearance.restyle(self.pal)
+            for canvas, _body in canvases.values():
+                canvas.configure(bg=self.pal["bg"])
+
+        appearance = self._appearance = widgets.Appearance(page("Оформление"), saved_theme, self.pal, preview_theme)
+        appearance.pack(fill="x")
 
         def cancel_settings():
-            if dict(self.THEMES)[theme_var.get()] != saved_theme:
-                self.apply_theme(saved_theme)
+            if (appearance.mode.get(), appearance.text_size.get()) != (saved_theme, saved_size):
+                self.apply_theme(saved_theme, saved_size)
             win.destroy()
         win.protocol("WM_DELETE_WINDOW", cancel_settings)
 
@@ -1502,6 +1714,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             ttk.Button(p, text=text, command=cmd).pack(anchor="w", pady=2)
 
         def save():
+            old_privacy = self.privacy_words(), self.cloud_chat_on()
             if daily.autostart_supported() and auto.get() != daily.autostart_enabled():
                 try:
                     daily.set_autostart(auto.get())
@@ -1539,8 +1752,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                      dictation_auto_phrases=bool(d_auto.get()),
                      dictation_mode=next((k for k, v in dictation.MODES.items() if v == d_mode.get()),
                                          dictation.DEFAULT_MODE))
-            new_theme = dict(self.THEMES)[theme_var.get()]
-            s.update(close_to_tray=bool(tray_var.get()), check_updates=bool(upd.get()),
+            s.update(theme=appearance.mode.get(), reading_size=appearance.text_size.get(),
+                     close_to_tray=bool(tray_var.get()), check_updates=bool(upd.get()),
                      keep_audio_days=dict(self.KEEP_CHOICES)[keep.get()], whisper_model=model.get(), asr_engine=engines[engine.get()],
                      language=lang.get(), ollama_model=llm.get().strip() or self.default_llm,
                      record_meetings=self.record_meetings.get(), auto_transcribe=self.auto_transcribe.get(),
@@ -1553,12 +1766,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                      kanban_transcript=bool(k_text.get()), privacy_words=p_words.get().strip())
             for old_key in ("salute_enabled", "salute_key", "salute_scope", "salute_insecure"):
                 s.pop(old_key, None)                      # SaluteSpeech из программы убран
-            theme_changed = new_theme != s.get("theme", "system")
-            s["theme"] = new_theme
-            if theme_changed:
-                self.apply_theme(new_theme)
-                theme_changed = False
             self.save_settings()
+            if old_privacy != (self.privacy_words(), self.cloud_chat_on()):
+                self._shown = None
+                self.refresh_records()
             if dict_changed:
                 self.setup_dictation()
             elif d_on.get() and old[:3] != (model.get(), lang.get(), engines[engine.get()]):
@@ -1579,23 +1790,45 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Button(bar, text="Отмена", command=cancel_settings).pack(side="right")
         ttk.Button(bar, text="Сохранить", style="Accent.TButton", command=save).pack(side="right", padx=(0, 8))
 
-    def apply_theme(self, mode):
-        """Сменить оформление сразу, без перезапуска."""
-        self.pal = theme.apply(self.root, mode)
-        for text in (self.sum_text, self.tr_text):
-            theme.text_style(text, self.pal)
-            text.configure(state="disabled")
-        self.status.restyle(self.pal)
-        self.work.restyle(self.pal)
-        self.records_tree.set_pal(self.pal)
+    def sync_system_theme(self):
+        """Пока настройки открыты, учитываем предпросмотр вместо сохранённого выбора."""
+        if not self.root.winfo_viewable():
+            return
+        picker = self._appearance
+        if picker is not None and picker.winfo_exists():
+            name = picker.update_system_label()
+            if picker.mode.get() == "system" and self.pal["name"] != name:
+                picker.system_btn.invoke()     # обновить и образец, и фон страниц настроек
+        elif self.settings.get("theme") not in theme.ORDER:
+            self.apply_theme("system")
+
+    def apply_theme(self, mode, text_size=None):
+        """Перекрасить открытые виджеты на месте, сохранив позицию чтения и выделение."""
+        size = self.pal["reading_size"] if text_size is None else theme.reading_size(text_size)
+        name = theme.resolve(mode)
+        if name != self.pal["name"]:
+            self.pal = theme.apply(self.root, name, size)
+            self.status.restyle(self.pal)
+            self.work.restyle(self.pal)
+            self._level_images = widgets.level_images(self.root, self.pal)
+            self.records_tree.set_pal(self.pal)
+            self._fit_heading()
+            self._set_meeting_images()
+            self._fit_tabs()
+            for text in (self.sum_text, self.chat_log):
+                for section in text.image_names():
+                    text.image_configure(section, image=self._section_images[section])
+            self.voices_canvas.configure(bg=self.pal["bg"])
+            self.action_bar.configure(bg=self.pal["select"])
+            self.action_text.configure(bg=self.pal["select"], fg=self.pal["select_fg"], font=(theme.FONT, 10))
+            self.refresh_status()
+        elif size != self.pal["reading_size"]:
+            self.pal["reading_size"] = size
+        else:
+            return
+        for text in (self.sum_text, self.task_text, self.tr_text):
+            theme.text_style(text, self.pal, paper=True)
         self.chat_restyle()
-        self.action_bar.configure(bg=self.pal["select"])
-        self.action_text.configure(bg=self.pal["select"], fg=self.pal["select_fg"], font=(theme.FONT, 10))
-        if getattr(self, "_placeholder", False):
-            self._entry_style("Placeholder.TEntry")
-        self.refresh_records()
-        self.show_meeting(self.selected, force=True)
-        self.refresh_status()
 
     # ------------------------------------------------------------------
     # Журнал отправок в облако

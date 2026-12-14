@@ -37,6 +37,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual(ui_main.MainWindow.busy_chip("расшифровка 46%"), "46%")
         self.assertEqual(ui_main.MainWindow.busy_chip("готовлю итоги"), "итоги…")
 
+    def test_display_title_keeps_user_text(self):
+        data = {"window": "Планёрка | MRM meet", "meeting": "MRM meet"}
+        self.assertEqual(ui_main.display_title(data), "Планёрка")
+        self.assertEqual(ui_main.display_title(dict(data, title="Замечания | MRM meet")), "Замечания | MRM meet")
+        self.assertEqual(ui_main.display_title(dict(data, window="Продукт | Цены")), "Продукт | Цены")
+        self.assertEqual(ui_main.display_title({"meeting": "Zoom"}), "Zoom")
+
 
 if __name__ == "__main__":
     unittest.main()

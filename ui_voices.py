@@ -359,10 +359,8 @@ class VoicesUI:
         nb.add(page, text="Голоса")
         bg = ttk.Style(page).lookup("TFrame", "background") or self.pal["bg"]
         cv = self.voices_canvas = tk.Canvas(page, highlightthickness=0, bd=0, background=bg)
-        sb = ttk.Scrollbar(page, orient="vertical", command=cv.yview)
-        cv.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
         cv.pack(side="left", fill="both", expand=True)
+        widgets.auto_scroll(cv)
         body = self.voices_body = ttk.Frame(cv, padding=(4, 10, 12, 10))
         wid = cv.create_window((0, 0), window=body, anchor="nw")
 
@@ -398,10 +396,15 @@ class VoicesUI:
         sp = voices.read_speakers(wav)
 
         def note(text, style="Muted.TLabel"):
-            ttk.Label(tab, text=text, style=style, wraplength=520, justify="left").pack(anchor="w", pady=(0, 8))
+            label = ttk.Label(tab, text=text, style=style, wraplength=520, justify="left")
+            label.pack(fill="x", pady=(0, 8))
+            label.bind("<Configure>", lambda e: label.configure(wraplength=max(200, e.width - 6)))
 
         if not has_text:
             note("Голоса определяются после расшифровки встречи.")
+            return
+        if not wav.exists() and not (sp or {}).get("clusters"):
+            note("Аудиозаписи уже нет. Для определения голосов нужен звук, а расшифровку можно читать и без него.")
             return
         if sp is None:
             note("Программа может различить, кто из участников что сказал, и подписать реплики именами. "
@@ -467,16 +470,18 @@ class VoicesUI:
                    command=lambda: self.save_voice_names(wav)).pack(side="left")
         ttk.Button(bar, text="Подписать по известным", command=lambda: self.rematch_voices(wav)).pack(
             side="left", padx=(8, 0))
-        ttk.Button(bar, text="🎯 Игра «Кто говорит?»", command=lambda: self.voice_game(wav)).pack(
-            side="left", padx=(8, 0))
+        if wav.exists():
+            ttk.Button(bar, text="Игра «Кто говорит?»", command=lambda: self.voice_game(wav)).pack(
+                side="left", padx=(8, 0))
         widgets.flowify(bar)
+        if not wav.exists():
+            note("Аудио удалено — отрывки недоступны, но имена записать можно.", "Small.TLabel")
+            return
         self._count_row(tab, wav, sp, "Определить заново")
         found = len(clusters)
         ttk.Label(tab, text=f"Найдено голосов: {found}. Если людей было больше или меньше — укажите число и "
                   "нажмите «Определить заново». Один человек может оказаться двумя голосами: впишите обоим одно имя.",
                   style="Small.TLabel", wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
-        if not wav.exists():
-            note("Аудио удалено — отрывки недоступны, но имена записать можно.", "Small.TLabel")
 
     def _count_row(self, parent, wav, sp, button_text):
         """«Сколько было собеседников?» — если автоматика ошиблась, число можно задать вручную."""
