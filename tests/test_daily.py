@@ -140,6 +140,14 @@ class Search(Base):
         wav.with_suffix(".json").write_text(json.dumps({"window": "Совещание"}, ensure_ascii=True), encoding="utf-8")
         self.assertEqual(daily.search(self.dir, "совещание"), {"20261004_100000"})
 
+    def test_find_task_by_assignee_and_deadline(self):
+        self.rec("20261001_100000", 1, summary={"tasks": [
+            {"task": "Собрать вопросы", "owner": "Ольга", "deadline": "четверг", "evidence": "обещаю уточнить"}]})
+        self.rec("20261002_100000", 1, summary={"tasks": [{"task": "Проверка", "owner": "Ольга"}]})
+        self.assertEqual(daily.search(self.dir, "ольга четверг"), {"20261001_100000"})
+        self.assertEqual(daily.search(self.dir, "обещаю"), {"20261001_100000"})
+        self.assertEqual(daily.search(self.dir, "ольга пятница"), set())
+
 
 class Autostart(unittest.TestCase):
     def test_command(self):

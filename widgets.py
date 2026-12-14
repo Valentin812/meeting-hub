@@ -20,8 +20,10 @@ def _pixel_rect(canvas, x1, y1, x2, y2, step, **kw):
 
 
 def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
-    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+    pts = [x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r,
+           x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2,
+           x1 + r, y2, x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1, x1 + r, y1]
     return canvas.create_polygon(pts, smooth=True, **kw)
 
 
@@ -91,6 +93,129 @@ def flowify(frame, vgap=6):
     return frame
 
 
+def auto_scroll(widget, style="Vertical.TScrollbar"):
+    """Показывать полосу прокрутки у виджета с pack только при переполнении."""
+    bar = ttk.Scrollbar(widget.master, style=style, command=widget.yview)
+
+    def update(first, last):
+        if float(first) <= 0 and float(last) >= 1:
+            if bar.winfo_manager():
+                bar.pack_forget()
+        else:
+            if not bar.winfo_manager():
+                bar.pack(side="right", fill="y", before=widget)
+            bar.set(first, last)
+
+    widget.configure(yscrollcommand=update)
+
+
+def document(parent, pal):
+    """Общая область чтения для документов и истории переписки."""
+    text = tk.Text(parent, width=1, height=1, state="disabled")
+    theme.text_style(text, pal, paper=True)
+    text.pack(side="left", fill="both", expand=True)
+    auto_scroll(text, "Paper.Vertical.TScrollbar")
+    return text
+
+
+class Appearance(ttk.Frame):
+    """Выбор темы по миниатюре и пример текста в том же стиле, что и в расшифровке."""
+
+    def __init__(self, master, mode, pal, preview):
+        super().__init__(master)
+        self.mode = tk.StringVar(self, mode)
+        self.text_size = tk.IntVar(self, pal["reading_size"])
+        self.tiles = {}
+        height = round(84 * theme.ui_scale(self))
+        heading = ttk.Frame(self)
+        heading.pack(fill="x")
+        ttk.Label(heading, text="Тема", style="H2.TLabel").pack(side="left")
+        self.system_btn = ttk.Radiobutton(heading, variable=self.mode, value="system", command=preview)
+        self.system_btn.pack(side="right")
+        self._system_name = None
+
+        grid = ttk.Frame(self)
+        grid.pack(fill="x", pady=(12, 4))
+        for dark in (False, True):
+            names = [name for name in theme.ORDER if theme.THEMES[name]["dark"] == dark]
+            row = 2 if dark else 0
+            for col, name in enumerate(names):
+                grid.columnconfigure(col, weight=1, uniform="themes")
+                tile = tk.Canvas(grid, height=height, width=1, bd=0, highlightthickness=0, cursor="hand2")
+                tile.grid(row=row, column=col, sticky="ew", padx=4)
+                radio = ttk.Radiobutton(grid, text=theme.THEMES[name]["label"], variable=self.mode,
+                                        value=name, command=preview, cursor="hand2", style="Theme.TRadiobutton")
+                radio.grid(row=row + 1, column=col, pady=(5, 12))
+                self.tiles[name] = tile
+                tile.bind("<Configure>", lambda _e, n=name: self._draw(n))
+                tile.bind("<Button-1>", lambda _e, r=radio: r.invoke())
+                tile.bind("<Enter>", lambda _e, n=name: self._draw(n, hover=True))
+                tile.bind("<Leave>", lambda _e, n=name: self._draw(n))
+
+        ttk.Frame(self, height=1, style="Rule.TFrame").pack(fill="x", pady=(0, 12))
+        ttk.Label(self, text="Размер текста", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(self, text="В итогах, задачах, расшифровках и чатах", style="Muted.TLabel").pack(anchor="w")
+        sizes = ttk.Frame(self)
+        sizes.pack(anchor="w", pady=(8, 8))
+        for value, label in theme.READING_SIZES.items():
+            ttk.Radiobutton(sizes, text=label, variable=self.text_size, value=value,
+                            command=preview).pack(side="left", padx=(0, 24))
+        self.sample = tk.Text(self, height=2, width=1, takefocus=False)
+        self.sample.insert("end", "00:12   ", "time")
+        self.sample.insert("end", "Анна\n", "they")
+        self.sample.insert("end", "Покажем команде новый дизайн в пятницу.")
+        self.sample.configure(state="disabled")
+        self.sample.pack(fill="x")
+        self.restyle(pal)
+
+    def restyle(self, pal):
+        self.pal = pal
+        self.update_system_label()
+        theme.text_style(self.sample, pal)
+        for name in self.tiles:
+            self._draw(name)
+
+    def update_system_label(self):
+        name = theme.resolve("system")
+        if name != self._system_name:
+            self._system_name = name
+            self.system_btn.configure(text=f'Как в Windows  ·  сейчас «{theme.THEMES[name]["label"]}»')
+        return name
+
+    def _draw(self, name, hover=False):
+        cv, p = self.tiles[name], theme.THEMES[name]
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w <= 1:
+            return
+        cv.delete("all")
+        selected = self.mode.get() == name
+        edge = self.pal["accent"] if selected or hover else self.pal["border"]
+        cv.configure(bg=self.pal["bg"])
+        _round_rect(cv, 2, 2, w - 2, h - 2, 9, outline=edge, width=2 if selected else 1, fill=p["bg"])
+
+        # Координаты в процентах: та же компоновка, что в главном окне.
+        def block(x, y, width, height, color):
+            cv.create_rectangle(round(w * x / 100), round(h * y / 100),
+                                round(w * (x + width) / 100), round(h * (y + height) / 100),
+                                fill=color, outline="")
+
+        nav = theme.sidebar_colors(p)
+        block(4, 8, 31, 83, p.get("sidebar", p["bg"]))
+        block(7, 13, 5, 9, nav["accent"])
+        block(15, 15, 16, 5, nav["text"])
+        block(7, 28, 25, 9, nav["surface"])
+        block(77, 10, 17, 9, p["accent"])
+        block(6, 54, 27, 16, nav["select"])
+        block(6, 54, 2, 16, nav["accent"])
+        for y, length in ((44, 18), (60, 21), (77, 15)):
+            block(10, y, length, 4, nav["select_fg"] if y == 60 else nav["muted"])
+        block(39, 29, 36, 6, p["text"])
+        block(39, 44, 56, 47, p["surface"])
+        block(44, 53, 14, 6, p["accent"])
+        block(44, 66, 45, 4, p["muted"])
+        block(44, 77, 32, 4, p["muted"])
+
+
 class Pill(tk.Canvas):
     """Скруглённая метка: текст на цветном фоне."""
 
@@ -100,31 +225,57 @@ class Pill(tk.Canvas):
         super().__init__(master, height=self.h, width=120, highlightthickness=0, bd=0, bg=pal["bg"])
         self.pal = pal
         self._last = None
+        self.bind("<Configure>", lambda _e: self._draw())
 
     def restyle(self, pal):
         self.pal = pal
         self.font.configure(family=theme.FONT)
         self._last = None
 
-    def set(self, text, bg, fg, outer=None):
+    def set(self, text, bg, fg, outer=None, dot=False):
         if outer:
             self.configure(bg=outer)
-        key = (text, bg, fg, self["bg"])
+        key = (text, bg, fg, self["bg"], dot)
         if key == self._last:
             return
         self._last = key
-        w = self.font.measure(text) + 28
-        self.configure(width=w)
+        self.configure(width=self.font.measure(text) + (44 if dot else 28))
+        self._draw()
+
+    def _draw(self):
+        if not self._last:
+            return
+        text, bg, fg, _, dot = self._last
+        w, h = self.winfo_width(), self.h
         self.delete("all")
-        h = self.h
+        if w < 32:
+            return
         if self.pal.get("relief") == "pixel":
             _pixel_rect(self, 1, 2, w - 1, h - 2, 3, fill=bg, outline=bg)
         else:
             _round_rect(self, 1, 2, w - 1, h - 2, (h - 4) // 2, fill=bg, outline=bg)
-        self.create_text(w // 2, h // 2, text=text, fill=fg, font=self.font)
+        if dot:
+            self.create_oval(13, h // 2 - 4, 21, h // 2 + 4, fill=fg, outline="")
+        self.create_text(w // 2 + (8 if dot else 0), h // 2,
+                         text=fit_line(text, self.font, w - (40 if dot else 24)), fill=fg, font=self.font)
 
     def cget_text(self):
         return self._last[0] if self._last else ""
+
+
+def fit_line(text, font, width):
+    """Первая строка с многоточием, если текст не помещается в доступную ширину."""
+    text = " ".join(text.split())
+    if font.measure(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid].rstrip() + "…") <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
 
 
 class MeetingList(ttk.Frame):
@@ -134,45 +285,47 @@ class MeetingList(ttk.Frame):
     """
 
     def __init__(self, master, pal, on_select, on_open):
-        super().__init__(master)
+        super().__init__(master, style="Side.TFrame")
         self.pal = pal
         self.on_select, self.on_open = on_select, on_open
-        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=pal.get("sidebar", pal["bg"]))
-        self.sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self.sb.set)
-        self.sb.pack(side="right", fill="y")
+        self.scale = theme.ui_scale(self)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=pal.get("sidebar", pal["bg"]),
+                                width=round(282 * self.scale), takefocus=True)
         self.canvas.pack(side="left", fill="both", expand=True)
+        auto_scroll(self.canvas, "Side.Vertical.TScrollbar")
         self.inner = tk.Frame(self.canvas, bg=pal.get("sidebar", pal["bg"]))
         self.win = self.canvas.create_window(0, 0, anchor="nw", window=self.inner)
         self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
-        self.canvas.bind("<Enter>", lambda _e: self._wheel(True))
-        self.canvas.bind("<Leave>", lambda _e: self._wheel(False))
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Down>", lambda _e: self.move(1))
+        self.canvas.bind("<Up>", lambda _e: self.move(-1))
+        self.canvas.bind("<Return>", lambda _e: self.selected and self.on_open(self.selected))
         self.title_font = tkfont.Font(**self._title_spec())
         self.small_font = tkfont.Font(family=theme.FONT, size=9)
-        self.day_font = tkfont.Font(family=theme.FONT, size=8, weight="bold")
-        self.cards = {}            # iid -> dict(widgets)
+        self.day_font = tkfont.Font(family=theme.FONT, size=9, weight="bold")
+        self.cards = {}
         self.order = []
         self.selected = None
+        self.hover = None
         self._structure = None
 
     @staticmethod
     def _title_spec():
         """Полужирный Segoe UI выглядит легче жирного; у ретро-тем остаётся свой шрифт."""
         if theme.FONT == "Segoe UI":
-            return {"family": "Segoe UI Semibold", "size": 10}
+            return {"family": "Segoe UI Semibold", "size": 11}
         return {"family": theme.FONT, "size": 10, "weight": "bold"}
-
-    # --- прокрутка колесом
-    def _wheel(self, on):
-        if on:
-            self.canvas.bind_all("<MouseWheel>", self._on_wheel)
-        else:
-            self.canvas.unbind_all("<MouseWheel>")
 
     def _on_wheel(self, e):
         if self.canvas.yview() != (0.0, 1.0):
             self.canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+    def move(self, step):
+        if self.order:
+            i = self.order.index(self.selected) if self.selected in self.cards else -1
+            self.select(self.order[min(len(self.order) - 1, max(0, i + step))], notify=True)
+        return "break"
 
     # --- данные
     def rows(self):
@@ -183,10 +336,35 @@ class MeetingList(ttk.Frame):
 
     def set_pal(self, pal):
         self.pal = pal
-        self._structure = None
         for f in (self.small_font, self.day_font):
             f.configure(family=theme.FONT)
         self.title_font.configure(**{"weight": "normal", **self._title_spec()})
+        side = pal.get("sidebar", pal["bg"])
+        self.canvas.configure(bg=side)
+        self.inner.configure(bg=side)
+        for child in self.inner.winfo_children():
+            if isinstance(child, tk.Frame):
+                self._day_colors(child)
+        for iid in self.cards:
+            self._paint(iid)
+
+    def _day_colors(self, row):
+        side = self.pal.get("sidebar", self.pal["bg"])
+        nav = theme.sidebar_colors(self.pal)
+        row.configure(bg=side)
+        row.label.configure(bg=side, fg=nav["muted"])
+        row.line.configure(bg=nav["border"])
+
+    def _make_day(self, day):
+        row = tk.Frame(self.inner)
+        row.pack(fill="x", padx=12, pady=(18 if self.order else 6, 6))
+        row.label = tk.Label(row, text=day.upper(), font=self.day_font)
+        row.label.pack(side="left")
+        row.line = tk.Frame(row, height=1)
+        row.line.pack(side="left", fill="x", expand=True, padx=(12, 0))
+        self._day_colors(row)
+        for widget in (row, row.label, row.line):
+            widget.bind("<MouseWheel>", self._on_wheel)
 
     def set_rows(self, rows):
         structure = [(r["day"], r["iid"]) for r in rows]
@@ -194,105 +372,94 @@ class MeetingList(ttk.Frame):
             for child in self.inner.winfo_children():
                 child.destroy()
             self.cards, self.order = {}, []
-            self.canvas.configure(bg=self.pal.get("sidebar", self.pal["bg"]))
-            self.inner.configure(bg=self.pal.get("sidebar", self.pal["bg"]))
+            self.hover = None
+            if not rows:
+                self.inner.configure(height=1)
             day = None
             for r in rows:
                 if r["day"] != day:
                     day = r["day"]
-                    tk.Label(self.inner, text=day.upper(), font=self.day_font, fg=self.pal["faint"],
-                             bg=self.pal.get("sidebar", self.pal["bg"]), anchor="w").pack(fill="x", padx=10, pady=(10 if self.order else 2, 2))
-                self._make_card(r)
+                    self._make_day(day)
+                self._make_card(r["iid"])
             self._structure = structure
-            if self.selected not in self.cards:
-                self.selected = None
+            self.selected = None       # после перестройки новый виджет нужно прокрутить в поле зрения
         for r in rows:
-            self._update_card(r)
-        self._paint_all()
+            card = self.cards[r["iid"]]
+            if card["row"] != r:
+                card["row"] = r
+                self._paint(r["iid"])
 
-    def _make_card(self, r):
-        pal = self.pal
-        card = tk.Frame(self.inner, bg=pal.get("sidebar", pal["bg"]), cursor="hand2")
-        card.pack(fill="x", padx=4, pady=1)
-        bar = tk.Frame(card, width=3, bg=pal.get("sidebar", pal["bg"]))
-        bar.pack(side="left", fill="y")
-        body = tk.Frame(card, bg=pal.get("sidebar", pal["bg"]))
-        body.pack(side="left", fill="both", expand=True, padx=(9, 10), pady=4)
-        title = tk.Label(body, font=self.title_font, anchor="w", justify="left", bg=pal.get("sidebar", pal["bg"]), fg=pal["text"])
-        title.pack(fill="x")
-        row = tk.Frame(body, bg=pal.get("sidebar", pal["bg"]))      # время и метка — одной строкой
-        row.pack(fill="x")
-        chip = tk.Label(row, font=self.small_font, padx=6, pady=0)
-        chip.pack(side="right")
-        info = tk.Label(row, font=self.small_font, anchor="w", bg=pal.get("sidebar", pal["bg"]), fg=pal["muted"])
-        info.pack(side="left", fill="x", expand=True)
-        w = {"card": card, "bar": bar, "body": body, "title": title, "info": info, "chip": chip, "hover": False,
-             "row": row, "full": ""}
-        self.cards[r["iid"]] = w
-        self.order.append(r["iid"])
-        for widget in (card, body, title, info, chip, bar, row):
-            widget.bind("<Button-1>", lambda _e, i=r["iid"]: self.select(i, notify=True))
-            widget.bind("<Double-Button-1>", lambda _e, i=r["iid"]: self.on_open(i))
-            widget.bind("<Enter>", lambda _e, i=r["iid"]: self._hover(i, True))
-            widget.bind("<Leave>", lambda _e, i=r["iid"]: self._hover(i, False))
-        card.bind("<Configure>", lambda e, i=r["iid"]: self._fit(i, e.width))
+    def _make_card(self, iid):
+        card = tk.Canvas(self.inner, height=round(68 * self.scale), width=1, highlightthickness=0,
+                         bd=0, cursor="hand2", bg=self.pal.get("sidebar", self.pal["bg"]))
+        card.pack(fill="x", pady=1)
+        self.cards[iid] = {"card": card, "row": None}
+        self.order.append(iid)
+        card.bind("<Button-1>", lambda _e: self.select(iid, notify=True))
+        card.bind("<Double-Button-1>", lambda _e: self.on_open(iid))
+        card.bind("<Enter>", lambda _e: self._hover(iid))
+        card.bind("<Leave>", lambda _e: self._hover(None))
+        card.bind("<MouseWheel>", self._on_wheel)
+        card.bind("<Configure>", lambda _e: self._paint(iid))
 
-    def _fit(self, iid, width=None):
-        """Название в одну строку: не помещается — обрезаем с «…» (целиком оно видно справа, в карточке)."""
-        w = self.cards.get(iid)
-        if w is None:
-            return
-        avail = max(60, (width or w["card"].winfo_width()) - 26)
-        full, font = w["full"], self.title_font
-        text = full
-        if font.measure(full) > avail:
-            lo, hi = 0, len(full)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if font.measure(full[:mid].rstrip() + "…") <= avail:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            text = full[:lo].rstrip() + "…"
-        if w["title"].cget("text") != text:
-            w["title"].configure(text=text)
-
-    def _update_card(self, r):
-        w = self.cards[r["iid"]]
-        w["full"] = r["title"]
-        self._fit(r["iid"])
-        w["info"].configure(text=r["info"])
-        bg, fg = self.pal["pill"][CHIP.get(r["key"], "off")]
-        w["chip"].configure(text=r["chip"], bg=bg, fg=fg)
-
-    def _hover(self, iid, on):
+    def _hover(self, iid):
+        old, self.hover = self.hover, iid
+        if old in self.cards:
+            self._paint(old)
         if iid in self.cards:
-            self.cards[iid]["hover"] = on
             self._paint(iid)
 
     def _paint(self, iid):
-        w, pal = self.cards[iid], self.pal
+        card = self.cards[iid]
+        cv, row = card["card"], card["row"]
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w <= 1 or row is None:
+            return
+        pal = theme.sidebar_colors(self.pal)
+        side = self.pal.get("sidebar", self.pal["bg"])
         sel = iid == self.selected
-        bg = pal["select"] if sel else (pal["hover"] if w["hover"] else pal.get("sidebar", pal["bg"]))
-        for key in ("card", "body", "title", "info", "row"):
-            w[key].configure(bg=bg)
-        w["title"].configure(fg=pal["select_fg"] if sel else pal["text"])
-        w["info"].configure(fg=pal["select_fg"] if sel else pal["muted"])
-        w["bar"].configure(bg=pal["accent"] if sel else bg)
-
-    def _paint_all(self):
-        for iid in self.cards:
-            self._paint(iid)
+        pad = round(14 * self.scale)
+        r = round(11 * self.scale) if pal["relief"] == "flat" else 0
+        cv.delete("all")
+        cv.configure(bg=side)
+        if sel or iid == self.hover:
+            bg = pal["select"] if sel else pal["hover"]
+            _round_rect(cv, 0, 0, w, h, r, fill=bg, outline="")
+        if sel and pal["select"] != pal["accent"]:
+            cv.create_line(3, pad, 3, h - pad, fill=pal["accent"], width=round(3 * self.scale), capstyle="round")
+        cv.create_text(pad, h * .31, anchor="w", font=self.title_font, fill=pal["select_fg"] if sel else pal["text"],
+                       text=fit_line(row["title"], self.title_font, w - 2 * pad))
+        bg, fg = pal["pill"][CHIP.get(row["key"], "off")]
+        chip = row["chip"]
+        end = w - pad
+        start = end - self.small_font.measure(chip) - pad
+        y, dy = round(h * .7), round(10 * self.scale)
+        if pal["relief"] == "flat":
+            if sel and pal["select"] == pal["accent"]:
+                fg = pal["select_fg"]
+            radius = round(3 * self.scale)
+            cv.create_oval(start, y - radius, start + 2 * radius, y + radius, fill=fg, outline="")
+            cv.create_text(end, y, anchor="e", font=self.small_font, fill=fg, text=chip)
+        else:
+            cv.create_rectangle(start, y - dy, end, y + dy, fill=bg, outline="")
+            cv.create_text((start + end) / 2, y, font=self.small_font, fill=fg, text=chip)
+        cv.create_text(pad, y, anchor="w", font=self.small_font, fill=pal["select_fg"] if sel else pal["muted"],
+                       text=fit_line(row["info"], self.small_font, start - 2 * pad))
 
     def select(self, iid, notify=False):
         if iid not in self.cards:
             return
+        if notify:
+            self.canvas.focus_set()
         old, self.selected = self.selected, iid
+        if old == iid and not notify:
+            return                     # фоновое обновление статуса не сбрасывает прокрутку списка
         if old in self.cards:
             self._paint(old)
-        self._paint(iid)
+        if old != iid:
+            self._paint(iid)
         self.see(iid)
-        if notify:
+        if notify and old != iid:
             self.on_select(iid)
 
     def see(self, iid):
@@ -306,6 +473,125 @@ class MeetingList(ttk.Frame):
                 self.canvas.yview_moveto(max(0.0, (top - 40) / total))
         except (tk.TclError, KeyError):
             pass
+
+
+def level_images(root, pal):
+    """Шесть состояний шкалы, общие для микрофона и звука ПК. Обновляем без создания картинок в цикле."""
+    k = theme.ui_scale(root)
+    meters = []
+    for level in range(6):
+        image = tk.PhotoImage(master=root, width=round(31 * k), height=round(14 * k))
+        for i in range(5):
+            x = round((5 + 5 * i) * k)
+            image.put(pal["pill"]["ok"][1] if i < level else pal["faint"],
+                      to=(x, round((8 - i * 2) * k), x + round(3 * k), round(14 * k)))
+        meters.append(image)
+    return meters
+
+
+def meeting_images(root, pal):
+    """Линейные пиктограммы в одном масштабе. Отступ до текста — часть картинки."""
+    try:
+        from PIL import Image, ImageDraw, ImageTk
+    except ImportError:
+        return (), {}, {}
+    from modern import mix
+    k = theme.ui_scale(root)
+    nav = theme.sidebar_colors(pal)
+
+    def icon(symbol, color, tile=None, gap=6, size=16):
+        im = Image.new("RGBA", (64, 64))
+        draw = ImageDraw.Draw(im)
+
+        def line(*points):
+            draw.line(points, fill=color, width=6, joint="curve")
+
+        if symbol == "notes":
+            draw.rounded_rectangle((10, 4, 54, 60), radius=7, outline=color, width=6)
+            for y, end in ((20, 43), (32, 43), (44, 35)):
+                line(21, y, end, y)
+        elif symbol == "tasks":
+            for y in (18, 45):
+                line(3, y, 11, y + 8, 24, y - 9)
+                line(32, y, 60, y)
+        elif symbol == "wave":
+            for i, height in enumerate((9, 20, 28, 16, 8)):
+                x = 6 + 13 * i
+                line(x, 32 - height, x, 32 + height)
+        elif symbol == "people":
+            draw.ellipse((9, 6, 34, 31), outline=color, width=6)
+            draw.arc((0, 37, 43, 74), 180, 360, fill=color, width=6)
+            draw.arc((29, 6, 54, 31), -80, 80, fill=color, width=6)
+            draw.arc((19, 37, 62, 74), 275, 360, fill=color, width=6)
+        elif symbol == "decision":
+            line(5, 33, 24, 51, 59, 12)
+        elif symbol == "question":
+            draw.arc((12, 3, 53, 38), 180, 445, fill=color, width=7)
+            line(32, 34, 32, 45)
+            draw.ellipse((27, 52, 37, 62), fill=color)
+        elif symbol == "book":
+            line(32, 16, 23, 10, 4, 8, 4, 50, 23, 52, 32, 57, 41, 52, 60, 50, 60, 8, 41, 10, 32, 16, 32, 56)
+        elif symbol == "search":
+            draw.ellipse((4, 4, 47, 47), outline=color, width=6)
+            line(40, 40, 60, 60)
+        elif symbol == "edit":
+            line(7, 57, 11, 40, 43, 8, 49, 5, 59, 15, 56, 21, 24, 53, 5, 59)
+            line(37, 15, 49, 27)
+        elif symbol == "calendar":
+            draw.rounded_rectangle((4, 10, 60, 59), radius=9, outline=color, width=5)
+            line(6, 25, 58, 25)
+            for x in (18, 46):
+                line(x, 2, x, 17)
+        elif symbol == "export":
+            line(32, 3, 32, 41)
+            line(17, 26, 32, 41, 47, 26)
+            line(6, 40, 6, 56, 58, 56, 58, 40)
+        elif symbol == "settings":
+            import math
+            points = []
+            for i in range(8):
+                for step, radius in ((0, 23), (1, 23), (2, 30), (3, 30)):
+                    angle = (4 * i + step) * math.pi / 16
+                    points.append((32 + radius * math.cos(angle), 32 + radius * math.sin(angle)))
+            draw.line(points + points[:1], fill=color, width=5, joint="curve")
+            draw.ellipse((21, 21, 43, 43), outline=color, width=5)
+        elif symbol == "spark":
+            line(25, 7, 31, 26, 49, 34, 31, 41, 25, 60, 18, 41, 2, 34, 18, 26, 25, 7)
+            line(50, 0, 50, 21)
+            line(40, 10, 61, 10)
+        elif symbol == "info":
+            draw.ellipse((3, 3, 61, 61), outline=color, width=5)
+            line(32, 28, 32, 47)
+            draw.ellipse((28, 15, 36, 23), fill=color)
+        else:
+            draw.rounded_rectangle((4, 6, 60, 48), radius=12, outline=color, width=6)
+            line(16, 46, 14, 59, 31, 46)
+            line(17, 26, 47, 26)
+        inset = 24 if tile else 0
+        h = 64 + 2 * inset
+        box = Image.new("RGBA", (h + 4 * gap, h))
+        if tile:
+            ImageDraw.Draw(box).rounded_rectangle((0, 0, h - 1, h - 1), 32, fill=tile)
+        box.alpha_composite(im, (inset, inset))
+        factor = k * size / 64
+        dims = round(box.width * factor), round(box.height * factor)
+        return ImageTk.PhotoImage(box.resize(dims, Image.Resampling.LANCZOS), master=root)
+
+    tabs = tuple((icon(name, pal["muted"]), "selected", icon(name, pal["me"]))
+                 for name in ("notes", "tasks", "wave", "people", "spark"))
+    sections = {}
+    for symbol, kind in (("notes", "meet"), ("decision", "ok"), ("question", "busy"), ("review", "rec")):
+        bg, ink = pal["pill"][kind]
+        sections[symbol] = icon("info" if symbol == "review" else symbol, ink, bg, gap=10)
+    tint = mix(pal["surface"], pal["they"], .14)
+    sections["tasks"] = icon("tasks", pal["they"], tint, gap=10)
+    sections["spark"] = icon("spark", pal["they"], tint, gap=10)
+    sections["info"] = icon("info", pal["muted"], size=14)
+    tools = {"book": icon("book", pal["muted"]), "edit": icon("edit", pal["muted"], gap=0, size=15),
+             "settings": icon("settings", pal["muted"], gap=0, size=20), "export": icon("export", pal["me"]),
+             "calendar": icon("calendar", pal["muted"], gap=7, size=15),
+             "search": icon("search", nav["muted"], gap=0), "chat": icon("chat", nav["text"], gap=9)}
+    return tabs, sections, tools
 
 
 def app_icon(size=64):

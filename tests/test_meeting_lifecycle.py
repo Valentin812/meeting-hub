@@ -27,8 +27,8 @@ class Lifecycle(unittest.TestCase):
         a._saving_threads, a._stopping_muters, a._deferred_toasts = [], [], []
         a._ui_calls = queue.Queue()
         for name in ("store", "log", "root", "_enable_dnd", "_restore_dnd", "restore_win_sounds",
-                     "refresh_status", "refresh_prompt", "refresh_records", "auto_pause", "record_meetings",
-                     "auto_detect", "start_recording", "google_calendar"):
+                     "refresh_status", "refresh_prompt", "sync_system_theme", "refresh_records", "auto_pause",
+                     "record_meetings", "auto_detect", "start_recording", "google_calendar"):
             setattr(a, name, mock.Mock())
         a.record_meetings.get.return_value = a.auto_detect.get.return_value = False
 

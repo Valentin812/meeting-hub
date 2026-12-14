@@ -202,6 +202,8 @@ def _texts(folder, stem):
     for key, field in (("decisions", "text"), ("tasks", "task"), ("open_questions", "question")):
         for it in summary.get(key) or []:
             parts.append(str(it.get(field, "")) if isinstance(it, dict) else str(it))
+            if key == "tasks" and isinstance(it, dict):
+                parts.extend(str(it[k]) for k in ("owner", "deadline", "evidence") if it.get(k))
     lines = [ln for ln in _read_raw(folder / f"{stem}.txt").splitlines() if ln.strip()]
     return title, "\n".join(parts), lines
 

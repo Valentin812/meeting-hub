@@ -124,6 +124,177 @@ def check_com_order():
     assert "'с COM': 'ok'" in out, out
 
 
+def check_appearance(app):
+    """Реальные нажатия в настройках: предпросмотр не должен заново открывать встречу."""
+    from tkinter import ttk, font
+    from unittest.mock import patch
+    import theme
+    import widgets
+
+    def children(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from children(child)
+
+    def open_picker():
+        app.open_settings_dialog()
+        controls = list(children(app.settings_win))
+        nb = next(w for w in controls if isinstance(w, ttk.Notebook))
+        nb.select(next(t for t in nb.tabs() if nb.tab(t, "text") == "Оформление"))
+        app.root.update()
+        return next(w for w in controls if isinstance(w, widgets.Appearance))
+
+    def press(label):
+        next(w for w in children(app.settings_win) if isinstance(w, (ttk.Button, ttk.Radiobutton))
+             and w.cget("text") == label).invoke()
+        app.root.update()
+
+    original = app.pal["name"], app.pal["reading_size"]
+    text = app.tr_text
+    app.detail_nb.select(text.master)
+    app._write(text, [("Текст реплики\n" * 100, ())])
+    picker = open_picker()
+    app.settings_win.geometry(theme.size(app.root, 680, 480))
+    labels = [w for w in children(picker) if isinstance(w, ttk.Radiobutton) and w.cget("value") in theme.ORDER]
+    assert len(labels) == len(theme.ORDER)
+    text.yview("40.0")
+    text.tag_add("sel", "41.0", "41.5")
+    app.root.update()
+    start = text.index("@0,0")
+    assert start != "1.0"
+    assert picker.mode.get() == "system" and original[0] == theme.resolve("system")
+    with patch.object(theme, "windows_dark", return_value=True) as dark:
+        app.sync_system_theme()
+        app.root.update()
+        assert app.pal["name"] == "graphite" and "Графит" in picker.system_btn.cget("text")
+        assert picker.sample.cget("bg") == theme.THEMES["graphite"]["surface"]
+        press("Графит")    # тот же цвет, но теперь задан явно
+        dark.return_value = False
+        app.sync_system_theme()
+        assert app.pal["name"] == "graphite" and "Офис" in picker.system_btn.cget("text")
+        picker.system_btn.invoke()
+        app.root.update()
+        assert app.pal["name"] == "office"
+        assert text.index("@0,0") == start and text.get("sel.first", "sel.last") == "Текст"
+    for mode in theme.ORDER:
+        picker.tiles[mode].event_generate("<Button-1>", x=10, y=10)
+        app.root.update()
+        assert app.pal["name"] == mode and picker.mode.get() == mode
+        assert all(w.winfo_width() >= w.winfo_reqwidth() for w in labels), mode
+        assert app.detail_nb.select() == str(text.master) and text.index("@0,0") == start
+        assert text.get("sel.first", "sel.last") == "Текст"
+    press("Крупный")
+    assert font.Font(font=text.cget("font")).actual("size") == 13
+    assert app.settings.get("theme", "system") == "system" and "reading_size" not in app.settings
+    press("Отмена")
+    assert (app.pal["name"], app.pal["reading_size"]) == original
+    assert text.index("@0,0") == start and text.get("sel.first", "sel.last") == "Текст"
+    with patch.object(theme, "windows_dark", return_value=original[0] == "office"):
+        app.sync_system_theme()
+        app.root.update()
+        assert app.pal["name"] != original[0] and app.pal["name"] == theme.resolve("system")
+        assert text.index("@0,0") == start and text.get("sel.first", "sel.last") == "Текст"
+    open_picker()
+    press("Офис")
+    press("Компактный")
+    press("Сохранить")
+    saved = app.load_settings()
+    assert saved["theme"] == "office" and saved["reading_size"] == 10
+    with patch.object(theme, "windows_dark", return_value=True):
+        app.sync_system_theme()
+        assert app.pal["name"] == "office"
+
+
+def check_reading(app):
+    """Поиск и чтение на демоданных в минимальном окне. Настоящий звук и буфер обмена не нужны."""
+    from unittest.mock import Mock, patch
+    import theme
+
+    root = app.root
+    recording = app.selected
+    root.geometry(theme.size(root, 900, 560))
+    shutil.copytree(ROOT / "tests" / "data" / "demo", app.rec_folder, dirs_exist_ok=True)
+    app.refresh_records()
+    root.update()
+    assert app.search_var.get() == "" and not app.search_query()
+    app.focus_search()
+    app.search_var.set("следующая планёрка")
+    app._open_result()       # Enter раньше таймера поиска
+    root.update()
+    assert app.selected.stem == "20261026_100500"
+    assert app.d_title.cget("text") == "Планёрка отдела продаж"
+    assert app.proto_btn.winfo_width() >= app.proto_btn.winfo_reqwidth()
+    assert app.task_text.tag_ranges("found") and app.sum_text.tag_ranges("found")
+    with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as put:
+        app.more_menu.invoke("Копировать итоги")
+        copied = put.call_args.args[0]
+        assert copied.startswith("Резюме") and "Иван, Ольга" in copied and "следующая планёрка" in copied
+    app.detail_nb.select(app.tasks_tab)
+    app.apply_theme("dark", 13)
+    root.update()
+    assert app.task_text.xview() == (0.0, 1.0)
+    task = app.task_text
+    task.tag_add("sel", "1.0", "1.end")
+    selected = task.get("sel.first", "sel.last")
+    width = app.body.sashpos(0)
+    app.read_btn.invoke()
+    root.update()
+    assert not app.sidebar.winfo_ismapped() and app.detail_nb.select() == str(app.tasks_tab)
+    app.read_btn.invoke()
+    root.update()
+    assert app.sidebar.winfo_ismapped() and app.body.sashpos(0) == width
+    assert task.get("sel.first", "sel.last") == selected
+    app.detail_nb.select(app.chat_tab)
+    root.update()
+    assert app.chat_entry.winfo_ismapped() and app.chat_btn.winfo_ismapped()
+    app.chat_var.set("Черновик.")
+    app._use_example(app.EXAMPLES[0])
+    assert app.chat_var.get().startswith("Черновик.") and not app.chat_busy and not app.chat_histories
+    app.chat_entry.focus_force()
+    app.chat_entry.event_generate("<F11>")
+    root.update()
+    assert app.reading
+    app.chat_entry.event_generate("<Control-KeyPress>", keycode=0x46)   # физическая F в любой раскладке
+    root.update()
+    assert not app.reading and root.focus_get() == app.search_entry
+    assert not app.tr_text.tag_ranges("playable") and not app.chat_game.winfo_ismapped()
+    app.search_var.set("нет такого")
+    app.refresh_records()
+    root.update()
+    assert not app.meeting_rows() and app.empty_action.winfo_ismapped()
+    app.empty_action.invoke()
+    root.update()
+    assert len(app.meeting_rows()) == 4 and not app.search_query()
+
+    # У записи со звуком щелчок по реплике ведёт к её началу. Проверяем на временной записи smoke.
+    for suffix in (".transcript.json", ".txt"):
+        shutil.copyfile(ROOT / "tests" / "data" / "demo" / ("20261026_100500" + suffix), recording.with_suffix(suffix))
+    app.refresh_records()
+    app.records_tree.select(str(recording), notify=True)
+    tr = app.tr_text
+    app.detail_nb.select(tr.master)
+    root.update()
+    assert app.selected == recording and app.pbar.winfo_ismapped()
+    with patch.object(app, "play_from") as play:
+        x, y, *_ = tr.bbox("2.1")
+        for event in ("<Motion>", "<ButtonPress-1>", "<ButtonRelease-1>"):
+            tr.event_generate(event, x=x + 1, y=y + 1)
+        play.assert_called_once_with(3)
+    with patch.object(app, "player", Mock(path=recording)) as player:
+        # У нарисованного бегунка должна работать штатная перемотка ttk, а не только клик по реплике.
+        scale = app.p_scale
+        duration = player.duration = float(scale.cget("to"))
+        with patch.object(app, "_player_update"):
+            for event, pos in (("<ButtonPress-1>", 0), ("<B1-Motion>", .5), ("<ButtonRelease-1>", .5)):
+                x, y = scale.coords(duration * pos)
+                scale.event_generate(event, x=int(x), y=int(y))
+            assert abs(player.seek.call_args.args[0] / duration - .5) < .02
+        app.focus_search()
+        app.search_var.set("нет такого")
+        app.refresh_records()
+        player.stop.assert_called_once()
+
+
 def check_ui():
     # Работаем на копии, чтобы не трогать файл обучения в репозитории.
     work = Path(tempfile.mkdtemp())
@@ -215,8 +386,34 @@ def check_ui():
         root.after(1500, guard(finish_recording))
 
     def finish_recording():
+        import theme
+        from unittest.mock import patch
+        root.geometry(theme.size(root, 900, 560))
         app.refresh_status()
+        root.update()
         assert "Запись" in app.status.cget_text(), app.status.cget_text()
+        assert app._sources.winfo_ismapped() and app.rec_btn.winfo_width() >= app.rec_btn.winfo_reqwidth()
+        assert app._sources.winfo_width() >= app._sources.winfo_reqwidth()
+        with patch.object(app, "work_view", return_value="Расшифровка на паузе · в очереди ещё 3 встречи"):
+            width = app.body.sashpos(0)
+            app.body.sashpos(0, root.winfo_width() - 50)
+            app.refresh_status()
+            root.update()
+            assert app.work.winfo_ismapped() and app.work.winfo_width() >= app.work.winfo_reqwidth()
+            assert app.rec_btn.winfo_width() >= app.rec_btn.winfo_reqwidth()
+            assert app.sidebar.winfo_width() == app.body.sashpos(0)
+            assert app.records_tree.winfo_width() <= app.sidebar.winfo_width()
+            app.body.sashpos(0, width)
+        mic, system, private = app._sources.winfo_children()[1:]
+        assert mic.cget("image") and system.cget("image")
+        for control, flag in ((mic, "mic_muted"), (system, "system_muted"), (private, "confidential")):
+            initial = getattr(app.recorder, flag)
+            control.invoke()
+            assert getattr(app.recorder, flag) != initial
+            if control in (mic, system):
+                assert str(control.cget("image")[0]) == str(app._level_images[0])
+            control.invoke()
+            assert getattr(app.recorder, flag) == initial
         app.user_action("manual_end")
         assert app.recorder is None
         wait_saved()
@@ -235,21 +432,12 @@ def check_ui():
         app.on_meeting_selected()
         app.show_meeting(app.selected, force=True)
         assert app.d_title.cget("text"), "пустой заголовок встречи"
-        app.open_settings_dialog()
-        root.update()
-        for mode in ("dark", "latte", "cappuccino", "mac", "mac_dark", "pixel", "win95", "light"):   # смена оформления на лету
-            app.apply_theme(mode)
-            root.update()
-        app.settings_win.destroy()
+        check_appearance(app)
         app.open_journal_window()
         root.update()
         app.journal_win.destroy()
         root.update()
-        app.search_entry.focus_set()
-        app._search_placeholder(False)
-        app.search_var.set("нет такого")
-        app.refresh_records()
-        assert app.meeting_rows() == [], app.meeting_rows()
+        check_reading(app)
         seen.append("recorded")
         app.quit_app()
 

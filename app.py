@@ -54,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.19"
+APP_VERSION = "7.45.20"
 
 import support
 from support import app_dir, data_dir
@@ -393,7 +393,7 @@ class App(MainWindow):
         self.record_meetings = tk.BooleanVar(value=bool(st.get("record_meetings", True)))
         self.auto_transcribe = tk.BooleanVar(value=bool(st.get("auto_transcribe", True)))
         self.auto_summary = tk.BooleanVar(value=bool(st.get("auto_summary", True)))
-        self.pal = theme.apply(root, st.get("theme", "system"))
+        self.pal = theme.apply(root, st.get("theme", "system"), st.get("reading_size"))
         root.title("Meeting Hub")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build_main_ui()
@@ -474,6 +474,7 @@ class App(MainWindow):
                     self.refresh_records()
             self.refresh_status()
             self.refresh_prompt()
+            self.sync_system_theme()
         except Exception:
             self.log.exception("Ошибка обновления состояния записи")
         finally:

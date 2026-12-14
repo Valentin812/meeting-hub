@@ -278,7 +278,9 @@ jobs:
           Copy-Item tests\data\demo\* "$data\recordings\" -Force
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
-          foreach ($mode in "light", "dark", "latte", "cappuccino", "mac", "mac_dark", "pixel", "win95") {
+          $modes = python -c "import theme; print(*theme.ORDER, sep='\n')"
+          if ($LASTEXITCODE -ne 0 -or -not $modes) { throw "Could not read the theme list" }
+          foreach ($mode in $modes) {
             $settings = @{ first_run_done = $true; recording_consent = $true; theme = $mode; check_updates = $false; last_selected = "20261026_100500" } | ConvertTo-Json
             [IO.File]::WriteAllText("$data\meeting_hub_settings.json", $settings, [Text.UTF8Encoding]::new($false))
             $p = Start-Process -FilePath "$app\MeetingHub.exe" -PassThru
