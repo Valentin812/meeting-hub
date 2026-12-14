@@ -5,6 +5,7 @@
 а интерфейс собирается, проходит несколько циклов опроса, показывает все виды
 всплывающих окон и корректно закрывается. Реальную встречу он не заменяет.
 """
+import json
 import os
 import shutil
 import sys
@@ -124,6 +125,11 @@ def check_com_order():
     assert "'с COM': 'ok'" in out, out
 
 
+def tk_vars(root):
+    """Переменные закрытых диалогов должны исчезать сразу, до сборки мусора в потоке записи."""
+    return {str(name) for name in root.tk.call("info", "globals", "PY_VAR*")}
+
+
 def check_appearance(app):
     """Реальные нажатия в настройках: предпросмотр не должен заново открывать встречу."""
     from tkinter import ttk, font
@@ -153,6 +159,7 @@ def check_appearance(app):
     text = app.tr_text
     app.detail_nb.select(text.master)
     app._write(text, [("Текст реплики\n" * 100, ())])
+    existing = tk_vars(app.root)
     picker = open_picker()
     app.settings_win.geometry(theme.size(app.root, 680, 480))
     labels = [w for w in children(picker) if isinstance(w, ttk.Radiobutton) and w.cget("value") in theme.ORDER]
@@ -187,6 +194,7 @@ def check_appearance(app):
     assert font.Font(font=text.cget("font")).actual("size") == 13
     assert app.settings.get("theme", "system") == "system" and "reading_size" not in app.settings
     press("Отмена")
+    assert not tk_vars(app.root) - existing, "После отмены остались переменные настроек"
     assert (app.pal["name"], app.pal["reading_size"]) == original
     assert text.index("@0,0") == start and text.get("sel.first", "sel.last") == "Текст"
     with patch.object(theme, "windows_dark", return_value=original[0] == "office"):
@@ -197,9 +205,15 @@ def check_appearance(app):
     open_picker()
     press("Офис")
     press("Компактный")
+    soften = next(w for w in children(app.settings_win) if isinstance(w, ttk.Checkbutton)
+                  and w.cget("text").startswith("Приглушать микрофон"))
+    assert soften.instate(["selected"])
+    soften.invoke()
     press("Сохранить")
+    assert not tk_vars(app.root) - existing, "После сохранения остались переменные настроек"
     saved = app.load_settings()
     assert saved["theme"] == "office" and saved["reading_size"] == 10
+    assert saved["soften_mic"] is False
     with patch.object(theme, "windows_dark", return_value=True):
         app.sync_system_theme()
         assert app.pal["name"] == "office"
@@ -211,6 +225,15 @@ def check_reading(app):
     import theme
 
     root = app.root
+
+    def click(text, index):
+        text.see(index)
+        root.update()
+        x, y, *_ = text.bbox(index)
+        for event in ("<Motion>", "<ButtonPress-1>", "<ButtonRelease-1>"):
+            text.event_generate(event, x=x + 1, y=y + 1)
+        root.update()
+
     recording = app.selected
     root.geometry(theme.size(root, 900, 560))
     shutil.copytree(ROOT / "tests" / "data" / "demo", app.rec_folder, dirs_exist_ok=True)
@@ -244,6 +267,12 @@ def check_reading(app):
     root.update()
     assert app.sidebar.winfo_ismapped() and app.body.sashpos(0) == width
     assert task.get("sel.first", "sel.last") == selected
+    # Удалённое по сроку аудио не мешает найти реплику старой задачи без цитаты.
+    tr = app.tr_text
+    click(task, "ref1.first+3c")
+    assert app.detail_nb.select() == str(tr.master)
+    assert tr.tag_ranges("now") == tr.tag_ranges("seg5") and tr.bbox("seg5.first")
+    assert not tr.tag_ranges("playable") and not app.pbar.winfo_ismapped()
     app.detail_nb.select(app.chat_tab)
     root.update()
     assert app.chat_entry.winfo_ismapped() and app.chat_btn.winfo_ismapped()
@@ -267,32 +296,106 @@ def check_reading(app):
     assert len(app.meeting_rows()) == 4 and not app.search_query()
 
     # У записи со звуком щелчок по реплике ведёт к её началу. Проверяем на временной записи smoke.
-    for suffix in (".transcript.json", ".txt"):
+    for suffix in (".transcript.json", ".txt", ".summary.json"):
         shutil.copyfile(ROOT / "tests" / "data" / "demo" / ("20261026_100500" + suffix), recording.with_suffix(suffix))
+    transcript = recording.with_suffix(".transcript.json")
+    data = json.loads(transcript.read_text(encoding="utf-8"))
+    data["segments"][4]["end"] = 67  # голоса перекрываются
+    data["segments"][5]["word_starts"] = [59.05, 59.5, 60., 60.3, 60.6, 61.3, 62., 62.4, 64.5, 65.2]
+    transcript.write_text(json.dumps(data), encoding="utf-8")
+    summary = recording.with_suffix(".summary.json")
+    data = json.loads(summary.read_text(encoding="utf-8"))
+    data["tasks"][1]["evidence"] = "собрать вопросы"
+    summary.write_text(json.dumps(data), encoding="utf-8")
     app.refresh_records()
     app.records_tree.select(str(recording), notify=True)
-    tr = app.tr_text
-    app.detail_nb.select(tr.master)
+    app.detail_nb.select(app.sum_text.master)
     root.update()
     assert app.selected == recording and app.pbar.winfo_ismapped()
     with patch.object(app, "play_from") as play:
-        x, y, *_ = tr.bbox("2.1")
-        for event in ("<Motion>", "<ButtonPress-1>", "<ButtonRelease-1>"):
-            tr.event_generate(event, x=x + 1, y=y + 1)
-        play.assert_called_once_with(3)
-    with patch.object(app, "player", Mock(path=recording)) as player:
-        # У нарисованного бегунка должна работать штатная перемотка ttk, а не только клик по реплике.
+        click(app.sum_text, "ref0.first+3c")
+        play.assert_not_called()
+        assert tr.tag_ranges("now") == tr.tag_ranges("seg3") and tr.bbox("seg3.first")
+        click(tr, "seg3.first+1lines+1c")
+        play.assert_called_once_with(35)
+        app.detail_nb.select(app.tasks_tab)
+        click(task, "ref1.first+3c")
+        assert tr.get("now_word.first", "now_word.last") == "собрать вопросы"
+        assert "1:04" in task.get("ref1.first", "ref1.last")
+        click(tr, "now_word.first")
+        assert 64.2 < play.call_args.args[0] <= 64.5
+    with patch.object(app, "player", Mock(path=recording, duration=70., position=0., playing=False)) as player:
+        player.seek.side_effect = lambda pos: setattr(player, "position", pos)
         scale = app.p_scale
-        duration = player.duration = float(scale.cget("to"))
-        with patch.object(app, "_player_update"):
-            for event, pos in (("<ButtonPress-1>", 0), ("<B1-Motion>", .5), ("<ButtonRelease-1>", .5)):
-                x, y = scale.coords(duration * pos)
-                scale.event_generate(event, x=int(x), y=int(y))
-            assert abs(player.seek.call_args.args[0] / duration - .5) < .02
+        # При первом щелчке исходная длительность из метаданных неточна.
+        for event in ("<ButtonPress-1>", "<ButtonRelease-1>"):
+            x, y = scale.coords(.75 * float(scale.cget("to")))
+            scale.event_generate(event, x=int(x), y=int(y))
+        assert abs(player.position - 52.5) < .5 and not player.play.called
+        scale.configure(to=player.duration)
+        scale.focus_force()
+        root.update()
+        for event, pos in (("<ButtonPress-1>", .75), ("<B1-Motion>", .5), ("<ButtonRelease-1>", .5)):
+            x, y = scale.coords(player.duration * pos)
+            scale.event_generate(event, x=int(x), y=int(y))
+        middle = player.position
+        assert abs(middle - 35) < .5
+        scale.event_generate("<Right>")
+        assert player.position == middle + 5 and not player.play.called
+        scale.event_generate("<Left>")
+        assert player.position == middle
+        app.detail_nb.select(app.sum_text.master)
+        root.update()
+        player.position, player.playing = 59.1, True
+        app._player_update()
+        app.detail_nb.select(tr.master)
+        root.update()
+        assert tr.get("now_word.first", "now_word.last") == "Давай"
+        assert tr.bbox("now_word.first") and tr.tag_ranges("now") == tr.tag_ranges("seg5")
+        player.position = 64.3
+        app._player_update()
+        assert tr.get("now_word.first", "now_word.last") == "сначала"
+        tr.tag_add("sel", "now_word.first", "now_word.last")
+        player.position = 66.5
+        app._player_update()
+        assert tr.tag_ranges("now") == tr.tag_ranges("seg4")
+        player.position = 68
+        app._player_update()
+        assert not tr.tag_ranges("now") and not tr.tag_ranges("now_word")
+        assert tr.get("sel.first", "sel.last") == "сначала"
+        tr.tag_remove("sel", "1.0", "end")
+        player.position = 65.9
+        app._player_update()
+        assert tr.get("now_word.first", "now_word.last") == "вопросы."
+        tr.focus_force()
+        tr.event_generate("<Left>")
+        assert abs(player.position - 60.9) < .001 and player.playing, player.position
+        position = player.position
+        menu = root.nametowidget(str(app.speed_btn.cget("menu")))
+        menu.invoke("1,5×")
+        player.set_speed.assert_called_once_with(1.5)
+        assert player.position == position and player.playing
         app.focus_search()
+        app.search_entry.focus_force()
+        app.search_entry.event_generate("<Right>")
+        assert player.position == position
         app.search_var.set("нет такого")
         app.refresh_records()
         player.stop.assert_called_once()
+
+
+def check_window(app):
+    """Возврат из трея и смена размера не должны оставлять пустые поля вокруг панелей."""
+    from unittest.mock import patch
+    root = app.root
+    with patch.object(app, "check_updates"):
+        root.withdraw()
+        root.update()
+        root.geometry("1050x690")
+        app.show_window()
+        root.update()
+    assert app.body.winfo_ismapped()
+    assert (app.body.winfo_width(), app.body.winfo_height()) == (root.winfo_width(), root.winfo_height())
 
 
 def check_ui():
@@ -348,9 +451,9 @@ def check_ui():
                 print(f"::error title=smoke step {fn.__name__}::{type(e).__name__}: {e}", flush=True)
                 seen.append("FAILED")
                 try:
-                    root.destroy()
+                    app.quit_app()             # завершить и поток значка в трее
                 except Exception:
-                    pass
+                    root.destroy()
         run.__name__ = fn.__name__
         return run
 
@@ -363,8 +466,11 @@ def check_ui():
             root.after_cancel(app._tick_job)
             app._tick_job = None
         assert app.wizard is not None and app.wizard.winfo_exists(), "мастер первого запуска не открылся"
+        wizard_vars = {str(app.wizard.consent), str(app.wizard.old_var)}
         app.wizard.finish()
         assert app.settings.get("first_run_done") and app.wizard is None
+        existing = tk_vars(root)
+        assert not existing & wizard_vars, "Остались переменные мастера"
         det = app.detector
         for kind in (COUNTDOWN, ASKING, ENDING):
             det.state = kind
@@ -379,6 +485,7 @@ def check_ui():
         assert det.state == IN_MEETING
         app.user_action("manual_end")
         assert det.state == IDLE and app.prompt is None
+        assert not tk_vars(root) - existing, "Остались переменные окна обнаружения встречи"
         # Запись по встрече: поддельные устройства, настоящие потоки и файлы.
         app.record_meetings.set(True)
         app.user_action("manual_start")
@@ -432,6 +539,7 @@ def check_ui():
         app.on_meeting_selected()
         app.show_meeting(app.selected, force=True)
         assert app.d_title.cget("text"), "пустой заголовок встречи"
+        check_window(app)
         check_appearance(app)
         app.open_journal_window()
         root.update()

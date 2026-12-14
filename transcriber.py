@@ -89,6 +89,10 @@ def merge(mine, theirs):
                 and len(merged[-1]["text"]) + len(s["text"]) <= MAX_TURN_CHARS:
             merged[-1]["end"] = max(merged[-1]["end"], s["end"])
             merged[-1]["text"] = (merged[-1]["text"] + " " + s["text"]).strip()
+            if merged[-1].get("word_starts") and s.get("word_starts"):
+                merged[-1]["word_starts"] = merged[-1]["word_starts"] + s["word_starts"]
+            else:
+                merged[-1].pop("word_starts", None)
         else:
             merged.append(dict(s))
     return merged

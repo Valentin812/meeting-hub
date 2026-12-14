@@ -13,7 +13,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, font as tkfont
 
+import numpy as np
+
 import appmute
+from analyzer import task_sources
 import daily
 import dictation
 import recorder as rec_mod
@@ -90,14 +93,29 @@ def display_title(item):
     return title
 
 
-def task_details(task):
+def task_details(task, source=""):
     """Исполнители и срок: метки остаются в копируемом тексте, выделены только известные значения."""
     who = str(task.get("owner") or "").strip()
     when = str(task.get("deadline") or "").strip()
     return [("Исполнители: ", ("details",)),
             (who or "не назначены", ("details", "person") if who else ("details",)),
             ("   ·   Срок: ", ("details",)),
-            ((when or "не указан") + "\n", ("details", "deadline") if when else ("details",))]
+            (when or "не указан", ("details", "deadline") if when else ("details",)),
+            (source + "\n", ("details", "source_time") if source else ("details",))]
+
+
+def word_cues(text, start, end, times=None, *, estimate=True):
+    """Метки слов текущей реплики. В старых записях известны только её начало и конец."""
+    spans = [m.span() for m in re.finditer(r"\S+", text)]
+    if not spans:
+        return []
+    if not (isinstance(times, list) and len(times) == len(spans)
+            and all(isinstance(t, (int, float)) and start <= t <= end for t in times)
+            and times == sorted(times)):
+        if not estimate:
+            return []
+        times = [start + (end - start) * a / len(text) for a, _ in spans]
+    return [(t, a, b) for t, (a, b) in zip(times, spans)]
 
 
 def read_json(path):
@@ -128,7 +146,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             except tk.TclError:
                 pass
         body = self.body = ttk.PanedWindow(root, orient="horizontal")
-        body.pack(fill="both", expand=True)
+        widgets.fill_window(body)
         self.reading = False
         left = self.sidebar = ttk.Frame(body, padding=(14, 14, 14, 16), style="Side.TFrame")
         body.add(left, weight=0)
@@ -274,16 +292,25 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.play_btn = ttk.Button(self.pbar, text="▶", width=3, style="Accent.TButton",
                                    command=self.play_selected_record)
         self.play_btn.pack(side="left")
-        self.p_time = ttk.Label(self.pbar, text="0:00 / 0:00", style="Muted.TLabel", width=15, anchor="e")
+        self._play_speed = 1.0
+        self.speed_btn = ttk.Menubutton(self.pbar, text="1×", width=5, style="Tool.TMenubutton")
+        self.speed_btn.pack(side="right", padx=(10, 0))
+        speeds = tk.Menu(self.speed_btn, tearoff=False)
+        self.speed_btn.configure(menu=speeds)
+        for speed in player_mod.SPEEDS:
+            speeds.add_command(label=self._speed_label(speed), command=lambda v=speed: self._set_speed(v))
+        self.p_time = ttk.Label(self.pbar, text="0:00 / 0:00", style="Muted.TLabel", anchor="e")
         self.p_time.pack(side="right")
-        self.p_scale = ttk.Scale(self.pbar, from_=0, to=1, orient="horizontal", style="Player.Horizontal.TScale")
+        self.p_scale = ttk.Scale(self.pbar, from_=0, to=1, orient="horizontal", style="Player.Horizontal.TScale",
+                                 cursor="hand2")
         self.p_scale.pack(side="left", fill="x", expand=True, padx=10)
-        self.p_scale.bind("<ButtonPress-1>", lambda _e: setattr(self, "_p_drag", True))
+        self.p_scale.bind("<ButtonPress-1>", self._player_scrub)
+        self.p_scale.bind("<B1-Motion>", self._player_scrub)
         self.p_scale.bind("<ButtonRelease-1>", self._player_seek_release)
-        self.p_scale.configure(command=self._player_scale_moved)
         self.player = None
         self._p_drag = False
         self._p_job = None
+        self._clip_job = None
         self._segments = []
 
         self.action_bar = tk.Frame(self.detail, bg=pal["select"], padx=14, pady=10)
@@ -298,6 +325,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.sum_text = self._text_tab(self.detail_nb, "Итоги")
         self.task_text = self._text_tab(self.detail_nb, "Задачи")
         self.tasks_tab = self.task_text.master
+        for doc in (self.sum_text, self.task_text):
+            doc.tag_bind("task_link", "<ButtonRelease-1>", self._open_task_source)
+            doc.tag_bind("task_link", "<Enter>", lambda e: e.widget.configure(cursor="hand2"))
+            doc.tag_bind("task_link", "<Leave>", lambda e: e.widget.configure(cursor=""))
         self.tr_text = self._text_tab(self.detail_nb, "Расшифровка")
         self.fix_bar = ttk.Frame(self.tr_text.master)
         ttk.Button(self.fix_bar, text="Исправить голос…", command=self.fix_selected_voice).pack(side="right")
@@ -306,12 +337,17 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         hint.pack(side="left", fill="x", expand=True, padx=(4, 8))
         hint.bind("<Configure>", lambda e: hint.configure(wraplength=max(100, e.width - 6)))
         self.tr_text.bind("<Button-3>", self._transcript_menu)
+        self.tr_text.bind("<Map>", self._show_playhead)
         self.tr_text.tag_bind("playable", "<ButtonRelease-1>", self._play_segment)
         self.tr_text.tag_bind("playable", "<Enter>", lambda _e: self.tr_text.configure(cursor="hand2"))
         self.tr_text.tag_bind("playable", "<Leave>", lambda _e: self.tr_text.configure(cursor=""))
         self.build_voices_tab(self.detail_nb)
         self._set_meeting_images()
         self.build_chat_tab(self.detail_nb)
+        for control in (self.play_btn, self.speed_btn, self.p_scale, self.tr_text, self.sum_text, self.task_text, self.chat_log,
+                        self.records_tree.canvas, self.detail_nb):
+            control.bind("<Left>", self._player_step)
+            control.bind("<Right>", self._player_step)
         self.detail_nb.bind("<Configure>", self._fit_tabs)
 
         self.empty = ttk.Frame(right, padding=(16, 36))
@@ -621,9 +657,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self._fill_action(wav, state, key)
         result = read_json(self.summary_path(wav))
         tasks = [t for t in (result or {}).get("tasks") or [] if isinstance(t, dict)]
-        self._render_summary(result, tasks, key)
-        self._render_tasks(tasks, bool(result))
-        self._render_transcript(wav)
+        segments = self._render_transcript(wav)
+        self._task_targets = [self._task_target(source, segments) for source in task_sources(tasks, segments)]
+        linked = list(zip(tasks, self._task_targets))
+        self._render_summary(result, linked, key)
+        self._render_tasks(linked, bool(result))
         self._highlight_search()
         self.render_voices(wav)
         self.render_chat()
@@ -643,6 +681,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                     text.tag_add("found", idx, end)
                     idx = end
             text.tag_raise("found")
+            text.tag_raise("now_word")
             text.tag_raise("sel")
             first = text.tag_nextrange("found", "1.0")
             if first:
@@ -731,8 +770,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     @staticmethod
     def _write(text, chunks, icons=None):
-        text.configure(state="normal")
+        text.configure(state="normal", cursor="")
         text.delete("1.0", "end")
+        old = [t for t in text.tag_names() if t.startswith(("seg", "ref")) and t[3:].isdigit()]
+        if old:
+            text.tag_delete(*old)
         for chunk, tags in chunks:
             if icons and tags and tags[-1] in icons:
                 # Изображение исключается из копируемого текста и перекрашивается без его перезаписи.
@@ -742,6 +784,35 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             text.insert("end", chunk, tags)
         text.configure(state="disabled")
         text.yview_moveto(0)
+
+    def _task_target(self, source, segments):
+        if source is None:
+            return None
+        index, span = source
+        start, end, tag = self._segments[index]
+        at = start
+        if span and tag in self._word_starts:
+            # В склеенной реплике поручение бывает заметно позже её начала.
+            # Без меток слов лучше захватить контекст, чем отрезать начало.
+            cues = word_cues(segments[index]["text"], start, end, self._word_starts[tag], estimate=False)
+            at = next((t for t, a, b in cues if a <= span[0] < b), start)
+        return index, span, at
+
+    def _task_lines(self, tasks, summary=False):
+        """Номер, поручение, исполнитель, срок и цитата ведут к одной и той же реплике."""
+        kind = "bullet" if summary else "task"
+        for i, (task, source) in enumerate(tasks, 1):
+            link, stamp = (), ""
+            if source is not None:
+                _, span, at = source
+                link = ("task_link", f"ref{i - 1}")
+                stamp = "   ↗  " + ("" if span else "≈") + self._clock(at)
+            yield f"{i}.\t", (kind, "marker") + link
+            yield str(task.get("task") or "Без названия") + "\n", (("bullet", "assignment") if summary else ("task",)) + link
+            for value, tags in task_details(task, stamp):
+                yield value, tags + link
+            if not summary and task.get("evidence"):
+                yield f"«{task['evidence']}»\n", ("details",) + link
 
     def _render_summary(self, result, tasks, key):
         if not result:
@@ -764,10 +835,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                             if isinstance(d, dict)], "decision")
         if tasks:
             out.append(("Задачи\n", ("h", "tasks")))
-            for i, task in enumerate(tasks, 1):
-                out.append((f"{i}.\t", ("bullet", "marker")))
-                out.append((str(task.get("task") or "Без названия") + "\n", ("bullet", "assignment")))
-                out.extend(task_details(task))
+            out.extend(self._task_lines(tasks, summary=True))
         section("Открытые вопросы", [str(q.get("question", "")) for q in result.get("open_questions") or []
                                       if isinstance(q, dict)], "question")
         section("Проверьте", [f"{u.get('text', '')} — {u.get('reason', '')}".strip(" —")
@@ -781,25 +849,48 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if not tasks:
             hint = "В итогах этой встречи нет задач." if has_summary else "Задачи появятся после подготовки итогов."
             out.append((hint, ("muted",)))
-        for i, task in enumerate(tasks, 1):
-            out.append((f"{i}.\t", ("task", "marker")))
-            out.append((str(task.get("task") or "Без названия") + "\n", ("task",)))
-            out.extend(task_details(task))
-            if task.get("evidence"):
-                out.append((f"«{task['evidence']}»\n", ("details",)))
+        out.extend(self._task_lines(tasks))
         self._write(self.task_text, out)
         self.detail_nb.tab(self.tasks_tab, text=f"Задачи  {len(tasks)}" if tasks else "Задачи")
 
-    def _segment_at(self, event):
-        idx = self.tr_text.index(f"@{event.x},{event.y}")
-        for tag in self.tr_text.tag_names(idx):
-            if tag.startswith("seg") and tag[3:].isdigit():
-                return int(tag[3:])
+    @staticmethod
+    def _segment_at(event, prefix="seg"):
+        for tag in event.widget.tag_names(f"@{event.x},{event.y}"):
+            if tag.startswith(prefix) and tag[len(prefix):].isdigit():
+                return int(tag[len(prefix):])
+
+    def _open_task_source(self, event):
+        ref = self._segment_at(event, "ref")
+        if ref is None or event.widget.tag_ranges("sel"):
+            return
+        index, span, at = self._task_targets[ref]
+        if self.player is not None and self.player.playing:
+            self._cancel_clip()
+            self.player.pause()  # автопрокрутка не должна увести от выбранной задачи
+            self._player_update()
+        text = self.tr_text
+        self.detail_nb.select(text.master)
+        text.focus_set()
+        text.tag_remove("sel", "1.0", "end")
+        self._last_seg = index
+        start, _, tag = self._segments[index]
+        self._mark_segment(tag, jump=True)
+        self._task_jump = index, max(start, at - 0.2)  # небольшой запас до первой согласной
+        if span:
+            self._show_word(span)
+            # До первого <Map> у вкладки высота в один пиксель. Ранний see()
+            # сдвинет имя говорящего и время за верхний край.
+            if text.winfo_ismapped():
+                text.see("now_word.first")
 
     def _play_segment(self, event):
         self._last_seg = self._segment_at(event)
         if self._last_seg is not None and not self.tr_text.tag_ranges("sel"):
-            self.play_from(self._segments[self._last_seg][0])
+            self.tr_text.focus_set()
+            if self._task_jump and self._task_jump[0] == self._last_seg:
+                self.play_from(self._task_jump[1])
+            else:
+                self.play_from(self._segments[self._last_seg][0])
 
     def _transcript_menu(self, event):
         """Правая кнопка по расшифровке: исправить голос у выделенных реплик."""
@@ -820,17 +911,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         data = read_json(tr_mod.output_paths(wav)[1]) or {}
         segs = data.get("segments") or []
         text = self.tr_text
-        for tag in text.tag_names():
-            if tag.startswith("seg"):
-                text.tag_delete(tag)
         self._segments = []
-        self._last_seg = None
-        self._now_tag = None
-        text.configure(cursor="")
+        self._word_starts = {}
+        self._last_seg = self._now_tag = self._now_word = self._task_jump = None
+        self._cues = []
         self.fix_bar.pack_forget()
         if not segs:
             self._write(text, [("Расшифровки пока нет.", ("muted",))])
-            return
+            return []
         out = []
         for i, s in enumerate(segs):
             tag = f"seg{i}"
@@ -838,11 +926,17 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             out.append((tr_mod.stamp(s.get("start", 0)) + "\t", ("time", tag)))
             out.append((s.get("speaker", "") + "\n", ("me" if me else "they", tag)))
             out.append((s.get("text", "") + "\n", ("speech", tag)))
-            self._segments.append((float(s.get("start", 0)), float(s.get("end", 0)), tag))
+            start, end = float(s.get("start", 0)), float(s.get("end", 0))
+            self._segments.append((start, end if end > start else start + .5, tag))
+            if s.get("word_starts"):
+                self._word_starts[tag] = s["word_starts"]
+        # Поиск сразу за уже закончившимися репликами, даже если голоса пересекаются.
+        self._ends = np.maximum.accumulate([end for _, end, _ in self._segments])
         self._write(text, out)
         if wav.exists():
             self.fix_bar.pack(side="bottom", fill="x", before=text, pady=(6, 0))
             text.tag_add("playable", "1.0", "end-1c")
+        return segs
 
     # ------------------------------------------------------------------
     # Проигрыватель
@@ -856,12 +950,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         p = self.player
         available = wav is not None and wav.exists()
         if p is not None and p.path is not None and (p.path != wav or not available):
+            self._cancel_clip()
             if self._p_job is not None:
                 self.root.after_cancel(self._p_job)
                 self._p_job = None
             p.stop()
             p.path = None
         if not available:
+            self._p_drag = False
             self.pbar.grid_remove()
             return
         self.pbar.grid()
@@ -869,15 +965,33 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             dur = float(meta.get("duration_sec") or 0)
             self.p_scale.configure(to=max(dur, 1))
             self.p_scale.set(0)
-            self.p_time.config(text=f"0:00 / {self._clock(dur)}")
+            self.p_time.config(text=f"0:00 / {self._clock(dur)}", width=2 * len(self._clock(dur)) + 3)
             self.play_btn.config(text="▶")
 
     def _ensure_player(self, wav):
         if self.player is None:
             self.player = player_mod.Player()
+            self.player.set_speed(self._play_speed)
         if self.player.path != wav:
             self.player.load(wav)
-            self.p_scale.configure(to=max(self.player.duration, 1))
+            self.p_scale.configure(to=self.player.duration or 1)
+            self.p_time.configure(width=2 * len(self._clock(self.player.duration)) + 3)
+
+    @staticmethod
+    def _speed_label(speed):
+        return f"{speed:g}×".replace(".", ",")
+
+    def _set_speed(self, speed):
+        if self.player is not None:
+            try:
+                self.player.set_speed(speed)
+            except player_mod.PlayerError as e:
+                self.player.set_speed(self._play_speed)
+                self._player_failed(self.selected, e)
+                return
+        self._play_speed = speed
+        self.speed_btn.config(text=self._speed_label(speed))
+        self.p_scale.focus_set()
 
     def play_selected_record(self):
         wav = self.current()
@@ -887,6 +1001,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             messagebox.showinfo("Встреча", "Аудио этой встречи удалено по сроку хранения; текст сохранён.",
                                 parent=self.root)
             return
+        self.play_btn.focus_set()
+        self._cancel_clip()
         try:
             self._ensure_player(wav)
             self.player.toggle()
@@ -895,14 +1011,22 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             return
         self._player_update()
 
-    def play_from(self, sec):
+    def _cancel_clip(self):
+        if self._clip_job is not None:
+            self.root.after_cancel(self._clip_job)
+            self._clip_job = None
+
+    def play_from(self, sec=None, *, play=True, fraction=None):
         wav = self.selected
         if wav is None or not wav.exists():
             return
+        self._cancel_clip()
         try:
             self._ensure_player(wav)
-            self.player.seek(max(0.0, sec - 0.3))
-            if not self.player.playing:
+            if fraction is not None:
+                sec = self.player.duration * fraction
+            self.player.seek(max(0.0, min(sec, self.player.duration)))
+            if play and not self.player.playing:
                 self.player.play()
         except Exception as e:
             self._player_failed(wav, e)
@@ -921,21 +1045,33 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                                "Если на компьютере Kaspersky — добавьте Meeting Hub в доверенные программы.",
                                parent=self.root)
 
-    def _player_scale_moved(self, value):
-        if self._p_drag and self.player is not None:
-            self.p_time.config(text=f"{self._clock(float(value))} / {self._clock(self.player.duration)}")
-
-    def _player_seek_release(self, _e=None):
-        self._p_drag = False
-        wav = self.selected
-        if wav is None or not wav.exists():
+    def _player_step(self, event):
+        if self._p_drag or not self.pbar.winfo_ismapped() or event.state & 0x2000D:  # Shift, Ctrl, Alt
             return
-        try:
-            self._ensure_player(wav)
-            self.player.seek(float(self.p_scale.get()))
-        except Exception as e:
-            self._player_failed(wav, e)
-        self._player_update()
+        loaded = self.player is not None and self.player.path == self.selected
+        if not loaded and event.widget not in (self.p_scale, self.play_btn):
+            return
+        pos = self.player.position if loaded else 0
+        self.play_from(pos + (5 if event.keysym == "Right" else -5), play=False)
+        return "break"
+
+    def _player_scrub(self, event):
+        # У TScale обычный щелчок сдвигает бегунок лишь на единицу и запускает автоповтор.
+        if not self._p_drag:
+            self.p_scale.focus_set()
+            self._p_drag = True
+        value = float(self.p_scale.get(event.x, event.y))
+        self.p_scale.set(value)
+        self.p_time.config(text=f"{self._clock(value)} / {self._clock(float(self.p_scale.cget('to')))}")
+        return "break"
+
+    def _player_seek_release(self, event):
+        if self._p_drag:
+            self._p_drag = False
+            # До первой загрузки длительность из описания записи может быть неточной.
+            value = float(self.p_scale.get(event.x, event.y))
+            self.play_from(play=False, fraction=value / float(self.p_scale.cget("to")))
+        return "break"
 
     def _player_update(self):
         if self._p_job is not None:
@@ -944,31 +1080,83 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         p = self.player
         if p is None:
             return
+        pos = p.position
         playing = p.playing
-        self.play_btn.config(text="❚❚" if playing else "▶")
+        button = "❚❚" if playing else "▶"
+        if self.play_btn.cget("text") != button:
+            self.play_btn.config(text=button)
         if not self._p_drag:
-            self.p_scale.set(p.position)
-            self.p_time.config(text=f"{self._clock(p.position)} / {self._clock(p.duration)}")
-        self._highlight_segment(p.position if playing or p.position > 0 else None)
+            self.p_scale.set(pos)
+            label = f"{self._clock(pos)} / {self._clock(p.duration)}"
+            if self.p_time.cget("text") != label:
+                self.p_time.config(text=label)
+        visible = self.tr_text.winfo_ismapped()
+        if visible or not playing:
+            self._highlight_segment(pos if pos < p.duration else None)
         if playing:
-            self._p_job = self.root.after(200, self._player_update)
+            self._p_job = self.root.after(120 if visible else 200, self._player_update)
 
-    def _highlight_segment(self, pos):
-        text = self.tr_text
-        now = None
-        if pos is not None:
-            for start, end, tag in self._segments:
-                if start - 0.2 <= pos <= max(end, start + 0.5):
-                    now = tag
+    def _show_playhead(self, _event):
+        """При входе во вкладку немедленно показать уже звучащее слово."""
+        p = self.player
+        if p is not None and p.path == self.selected and p.playing:
+            self._highlight_segment(p.position, reveal=True)
+        elif getattr(self, "_now_tag", None):
+            self.tr_text.see("now_word.first" if self._now_word else "now.first")
+
+    def _highlight_segment(self, pos, reveal=False):
+        self._task_jump = None
+        current = None
+        if pos is not None and self._segments:
+            first = self._ends.searchsorted(pos, side="right")
+            for i in range(first, len(self._segments)):
+                start, end, tag = self._segments[i]
+                if start > pos:
+                    if reveal and not current:
+                        self.tr_text.see(tag + ".first")
                     break
-        if now == getattr(self, "_now_tag", None):
+                if pos < end:
+                    current = start, end, tag
+        if current is None:
+            self._mark_segment(None)
             return
+        start, end, tag = current
+        text = self.tr_text
+        if tag != self._now_tag or not self._cues:
+            self._mark_segment(tag)
+            body = text.get(self._speech_start, tag + ".last").rstrip()
+            self._cues = word_cues(body, start, end, self._word_starts.get(tag))
+        word = next(((a, b) for t, a, b in reversed(self._cues) if t <= pos), None)
+        if word != self._now_word:
+            self._show_word(word)
+            reveal = True
+        if reveal and not text.tag_ranges("sel"):
+            text.see("now_word.first" if word else "now.first")
+
+    def _show_word(self, span):
+        # Один движущийся тег на весь документ; выделение для копирования не трогаем.
+        text = self.tr_text
+        text.tag_remove("now_word", "1.0", "end")
+        self._now_word = span
+        if span:
+            text.tag_add("now_word", *(f"{self._speech_start}+{i}c" for i in span))
+
+    def _mark_segment(self, now, jump=False):
+        text = self.tr_text
+        if not jump and now == getattr(self, "_now_tag", None):
+            return
+        self._cues = []
+        self._show_word(None)
         text.tag_remove("now", "1.0", "end")
         if now is not None:
             ranges = text.tag_ranges(now)
             if ranges:
+                self._speech_start = str(text.tag_nextrange("speech", *ranges)[0])
                 text.tag_add("now", ranges[0], ranges[-1])
-                text.see(ranges[0])
+                if jump:
+                    text.yview(ranges[0])
+                elif not text.tag_ranges("sel"):
+                    text.see(ranges[0])
         self._now_tag = now
 
     # ------------------------------------------------------------------
@@ -1034,6 +1222,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         tq = getattr(self, "tq", None)
         if tq is not None and str(wav) == tq.current:
             tq.cancel(wav)
+        if self.player is not None and self.player.path == wav:
+            self._player_show(None, {})
         failed = []
         for p in files:
             try:
@@ -1480,6 +1670,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             "Программа покажет, слышны ли вы и собеседники.")).pack(anchor="w")
         self.test_btn = ttk.Button(p, text="Проверить запись", style="Accent.TButton", command=self.test_recording)
         self.test_btn.pack(anchor="w", pady=(8, 16))
+        soften_mic = tk.BooleanVar(value=bool(s.get("soften_mic", True)))
+        ttk.Checkbutton(p, text="Приглушать микрофон в паузах между фразами", variable=soften_mic).pack(anchor="w")
+        hint(p, "Дыхание и фон в записи станут тише. Когда вы заговорите или снова включите микрофон "
+                "в записи, громкость вернётся. Собеседники слышат вас как обычно.")
         a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", False)))
         ttk.Checkbutton(p, text="Включать микрофон в записи при громком звуке", variable=a_mic).pack(
             anchor="w")
@@ -1530,12 +1724,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             "скачивается около 230 МБ). Если она не сработает или язык не русский, программа сама использует Whisper."
         )).grid(row=1, column=0, columnspan=2, sticky="w")
         ttk.Label(grid, text="Качество Whisper").grid(row=3, column=0, sticky="w", pady=(12, 4))
-        ttk.Combobox(grid, textvariable=model, values=list(tr_mod.MODELS), state="readonly",
-                     width=12).grid(row=3, column=1, sticky="w", padx=10, pady=(12, 4))
-        mhint = ttk.Label(grid, style="Small.TLabel")
+        quality = ttk.Combobox(grid, textvariable=model, values=list(tr_mod.MODELS), state="readonly", width=12)
+        quality.grid(row=3, column=1, sticky="w", padx=10, pady=(12, 4))
+        mhint = ttk.Label(grid, style="Small.TLabel", text=tr_mod.MODELS.get(model.get(), ""))
         mhint.grid(row=4, column=0, columnspan=2, sticky="w")
-        model.trace_add("write", lambda *_: mhint.config(text=tr_mod.MODELS.get(model.get(), "")))
-        mhint.config(text=tr_mod.MODELS.get(model.get(), ""))
+        quality.bind("<<ComboboxSelected>>", lambda e: mhint.config(text=tr_mod.MODELS.get(e.widget.get(), "")))
         ttk.Label(grid, text="Язык встреч").grid(row=2, column=0, sticky="w", pady=(12, 4))
         ttk.Combobox(grid, textvariable=lang, values=["ru", "en", "auto"], state="readonly",
                      width=12).grid(row=2, column=1, sticky="w", padx=10, pady=(12, 4))
@@ -1760,13 +1953,17 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                      auto_summary=self.auto_summary.get(), auto_detect=self.auto_detect.get(),
                      auto_pause=self.auto_pause.get(), voices_enabled=bool(voices_on.get()),
                      giga_enabled=bool(g_on.get()), giga_code=g_code.get().strip(),
-                     kanban_auto=bool(k_auto.get()), crm_auto=bool(c_auto.get()), **self._crm_product_choice(c_prod.get()), mute_win_sounds=bool(w_snd.get()), quiet_during_meeting=bool(q_meet.get()), auto_unmute_mic=bool(a_mic.get()), mute_apps=bool(m_apps.get()),
+                     kanban_auto=bool(k_auto.get()), crm_auto=bool(c_auto.get()), **self._crm_product_choice(c_prod.get()),
+                     mute_win_sounds=bool(w_snd.get()), quiet_during_meeting=bool(q_meet.get()),
+                     soften_mic=soften_mic.get(), auto_unmute_mic=bool(a_mic.get()), mute_apps=bool(m_apps.get()),
                      mute_apps_list=m_list.get().strip() or appmute.DEFAULT_LIST, mute_apps_all=bool(m_all.get()),
                      privacy_mask=bool(p_mask.get()),
                      kanban_transcript=bool(k_text.get()), privacy_words=p_words.get().strip())
             for old_key in ("salute_enabled", "salute_key", "salute_scope", "salute_insecure"):
                 s.pop(old_key, None)                      # SaluteSpeech из программы убран
             self.save_settings()
+            if self.recorder is not None:
+                self.recorder.soften_mic = s["soften_mic"]
             if old_privacy != (self.privacy_words(), self.cloud_chat_on()):
                 self._shown = None
                 self.refresh_records()

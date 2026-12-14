@@ -118,6 +118,24 @@ class EngineTests(unittest.TestCase):
         engine.dictating = True
         self.assertEqual(engine.transcribe(soft)[0]["text"], "привет мир")
 
+    def test_meeting_keeps_word_times_in_recording_coordinates(self):
+        e = self.engine()
+
+        def decode(stream):
+            stream.result.text = "да нет"
+            stream.result.tokens = list("да нет")
+            stream.result.timestamps = [.1, .2, .4, .5, .6, .7]
+
+        e.model.decode_stream = decode
+        parts = e.transcribe(np.concatenate([silence(1), tone(1), silence(.8), tone(1)]))
+        self.assertEqual(len(parts), 2)
+        expected = [round(s["start"] + t, 2) for s in parts for t in (.1, .5)]
+        merged = tr.merge(parts, [])
+        self.assertEqual(merged[0]["text"], "Да нет. Да нет.")
+        self.assertEqual(merged[0]["word_starts"], expected)
+        parts[1].pop("word_starts")
+        self.assertNotIn("word_starts", tr.merge(parts, [])[0])
+
     def test_dictation_word_boundaries_come_from_model(self):
         result = type("Result", (), {"text": "да да", "tokens": list("да да"),
                                      "timestamps": [0.1, 0.2, 0.4, 0.5, 0.6]})

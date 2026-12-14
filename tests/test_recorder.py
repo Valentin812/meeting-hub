@@ -79,6 +79,62 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class MicDucking(unittest.TestCase):
+    def test_quiet_voice_keeps_initial_consonant_and_noise_fades_back(self):
+        rate = rec_mod.RATE
+        noise = np.random.default_rng(42).normal(0, .03, rate * 3)
+        noise = np.convolve(noise, np.hanning(12) / np.hanning(12).sum(), "same").astype(np.float32)
+        # Тихий голос после 100 мс «ш» на границе блоков.
+        source = noise.copy()
+        source[rate:2 * rate] = .006 * np.sin(np.arange(rate) * 2 * np.pi * 165 / rate)
+        duck = rec_mod.MicDucker(rate)
+        out = []
+        for start in range(0, len(source), 800):
+            out.extend(duck.feed(start, source[start:start + 800]))
+        out.extend(duck.finish())
+        self.assertEqual([t for name, t, _ in out if name == "mic"], list(range(0, len(source), 800)))
+        result = np.concatenate([block for _, _, block in out])
+        self.assertEqual(len(result), len(source))
+        np.testing.assert_array_equal(result[rate - 1600:2 * rate], source[rate - 1600:2 * rate])
+        for part in (slice(4000, 9000), slice(-4000, None)):
+            self.assertLess(result[part].std(), noise[part].std() * .15)
+
+    def test_explicit_unmute_restores_even_quiet_audio(self):
+        duck = rec_mod.MicDucker(RATE)
+        for t in range(10):
+            list(duck.feed(t, np.zeros(400, np.float32)))
+        quiet = np.full(400, .0003, dtype=np.float32)
+        out = list(duck.feed(10, quiet, opened=True))
+        self.assertTrue(all(not block.any() for _, _, block in out[:-1]))
+        np.testing.assert_array_equal(out[-1][2], quiet)
+
+    def test_low_wind_noise_only_softened_on_mic_when_enabled(self):
+        rng = np.random.default_rng(42)
+        rate = rec_mod.RATE
+        wind = np.convolve(rng.normal(size=rate), np.hanning(120), "same")
+        wind = (wind * (.013 / wind.std())).astype(np.float32)
+        for name, enabled in (("mic", True), ("mic", False), ("system", True)):
+            blocks = iter(np.split(wind, 20))
+            source = mock.Mock()
+            rec = AudioRecorder(".", Backend({name: source}), soften_mic=enabled)
+            rec.tracks[name] = mock.Mock()
+            rec.running = True
+
+            def read(_frames):
+                block = next(blocks, None)
+                rec.running = block is not None
+                return block
+
+            source.read.side_effect = read
+            rec._capture_source(name)
+            self.assertEqual(rec._queue.qsize(), 20)
+            result = np.concatenate([rec._queue.get_nowait()[2] for _ in range(20)])
+            if name == "mic" and enabled:
+                self.assertLess(result[rate // 2:].std(), wind.std() * .15)
+            else:
+                np.testing.assert_array_equal(result, wind)
+
+
 class Realtime(Base):
     def test_disconnect_after_open_retries_and_marks_failed(self):
         source = mock.Mock(device="устройство")

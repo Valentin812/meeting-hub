@@ -36,6 +36,34 @@ class Split(unittest.TestCase):
         self.assertEqual(sum(len(c) for c in chunks), 10000)
 
 
+class TaskSources(unittest.TestCase):
+    def test_quote_wins_over_title_and_can_cross_a_segment_boundary(self):
+        segments = [{"text": "Отправить смету?"}, {"text": "Хорошо, я отправлю"},
+                    {"text": "расчёты и договор в пятницу."}]
+        tasks = [{"task": "Отправить смету", "evidence": "[00:12:34] Иван: «Я отправлю расчеты»"},
+                 {"task": "Передать документы", "evidence": "ДОГОВОР — в пятницу!"}]
+        sources = analyzer.task_sources(tasks, segments)
+        self.assertEqual([(i, segments[i]["text"][a:b]) for i, (a, b) in sources],
+                         [(1, "я отправлю"), (2, "договор в пятницу")])
+
+    def test_old_summaries_and_ambiguous_source(self):
+        segments = [{"text": "Смету пришлю в понедельник.", "speaker": "Иван"},
+                    {"text": "Смету пришлю в пятницу.", "speaker": "Ольга"}]
+        tasks = [{"task": "Прислать смету", "owner": "Иван"},
+                 {"task": "Прислать смету", "deadline": "пятница"},
+                 {"task": "Прислать смету", "evidence": "Смету пришлю"},
+                 {"task": "Нужно исправить проект", "owner": "Ольга", "deadline": "пятница"}]
+        self.assertEqual(analyzer.task_sources(tasks, segments), [(0, None), (1, None), None, None])
+        self.assertEqual(analyzer.task_sources(tasks, []), [None] * 4)
+
+    def test_repeated_quote_needs_independent_evidence(self):
+        tasks = [{"task": "Сделать макет", "evidence": "покажу макет", "owner": "Ольга"},
+                 {"task": "Позвонить Ивану", "owner": "Иван"}]
+        segments = [{"text": "Покажу макет", "speaker": "Иван"}, {"text": "И я покажу макет", "speaker": "Ольга"},
+                    {"text": "Ивану слово"}]
+        self.assertEqual(analyzer.task_sources(tasks, segments), [(1, (4, 16)), None])
+
+
 class Merge(unittest.TestCase):
     def test_dedupes_and_keeps_order(self):
         a = {"summary": ["Обсудили бюджет"], "decisions": [{"text": "Утвердить бюджет"}],

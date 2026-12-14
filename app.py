@@ -54,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.20"
+APP_VERSION = "7.45.21"
 
 import support
 from support import app_dir, data_dir
@@ -98,9 +98,6 @@ class MeetingPrompt(tk.Toplevel):
         self.head.pack(anchor="w")
         self.body = ttk.Label(box, wraplength=400, justify="left")
         self.body.pack(anchor="w", pady=(4, 8))
-        self.remember = tk.BooleanVar(value=False)
-        self.forget = tk.BooleanVar(value=True)
-        self.pattern = tk.StringVar()
         if kind == ASKING:
             self._build_learning(box)
         bar = ttk.Frame(box)
@@ -119,7 +116,17 @@ class MeetingPrompt(tk.Toplevel):
         y = self.winfo_screenheight() - self.winfo_reqheight() - 90
         self.geometry(f"+{max(0, x)}+{max(0, y)}")
 
+    def destroy(self):
+        super().destroy()
+        # У окна и дочерних виджетов есть циклические ссылки. Если оставить
+        # Variable сборщику мусора, её __del__ может вызвать Tcl из потока
+        # записи, пока главный поток ждёт запуска этого же потока.
+        self.remember = self.forget = self.pattern = None
+
     def _build_learning(self, box):
+        self.remember = tk.BooleanVar(self, False)
+        self.forget = tk.BooleanVar(self, True)
+        self.pattern = tk.StringVar(self)
         cand = self.app.detector.candidate
         titles = []
         if cand is not None:
@@ -334,6 +341,10 @@ class FirstRunWizard(tk.Toplevel):
         self.app.save_settings()
         self.app.wizard = None
         self.destroy()
+
+    def destroy(self):
+        super().destroy()
+        self.old_var = self.consent = None  # освободить в потоке Tk, как в MeetingPrompt
 
 
 class App(MainWindow):
@@ -1806,7 +1817,7 @@ class App(MainWindow):
         meta = {"meeting": (cand.label or cand.app) if cand and cand.kind != "manual" else "",
                 "window": strip_browser_suffix(cand.title) if cand and cand.title else "",
                 "started_by": WHO.get(initiator, initiator), "app_version": APP_VERSION}
-        rec = rec_mod.AudioRecorder(self.rec_folder)
+        rec = rec_mod.AudioRecorder(self.rec_folder, soften_mic=self.settings.get("soften_mic", True))
         try:
             rec.start(meta)
         except Exception as e:

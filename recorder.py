@@ -475,8 +475,71 @@ class _Track:
 # ---------------------------------------------------------------------------
 # Запись
 # ---------------------------------------------------------------------------
+class MicDucker:
+    """Мягко ослабить дыхание в паузах. До первой гласной сохраняем начало слова."""
+
+    def __init__(self, rate):
+        self.rate = rate
+        self.pending = []
+        self.buffered = self.hold = 0
+        self.gain = 1.0
+
+    def _voiced(self, samples):
+        # У гласных есть повторяющийся период, у дыхания — обычно нет, даже
+        # когда оно громкое. Короткие окна нужны и для тихой, быстрой речи.
+        n = max(1, self.rate // 20)
+        for i in range(0, len(samples), n):
+            x = samples[i:i + n]
+            if len(x) < n // 2 or np.dot(x, x) < len(x) * 0.001 ** 2:
+                continue
+            corr = np.correlate(x, x, "full")[len(x) - 1:]
+            first = max(1, self.rate // 420)
+            peaks = corr[first:self.rate // 75]
+            if not len(peaks) or peaks.max() <= 0.48 * corr[0]:
+                continue
+            # У низкого гула от выдоха корреляция медленно убывает, у голоса
+            # после провала снова вырастает почти до исходной. Громкий звук бережём.
+            if corr[0] > len(x) * 0.12 ** 2:
+                return True
+            period = first + peaks.argmax()
+            if corr[:period].min() < 0.15 * corr[0] and corr[period] > 0.75 * corr[first // 4]:
+                return True
+        return False
+
+    def _emit(self, active):
+        t, block = self.pending.pop(0)
+        self.buffered -= len(block)
+        # Около −18 дБ вместо полной тишины. Быстрый подъём, плавный спад без щелчка.
+        target = 1.0 if active else 0.125
+        if self.gain != target:
+            step = 1 / max(1, self.rate * (0.005 if active else 0.15))
+            change = np.arange(1, len(block) + 1, dtype=np.float32) * step
+            curve = np.minimum(target, self.gain + change) if active else np.maximum(target, self.gain - change)
+            self.gain = float(curve[-1])
+            block = block * curve
+        elif target != 1:
+            block = block * target
+        return "mic", t, block
+
+    def feed(self, t, block, opened=False):
+        self.pending.append((t, block))
+        self.buffered += len(block)
+        if opened or self._voiced(block):
+            self.hold = len(block) + int(0.22 * self.rate)
+        active = self.hold > 0
+        self.hold = max(0, self.hold - len(block))
+        # Задерживаем последние 150 мс паузы на случай, если это начало фразы.
+        # Исходные метки времени сохраняют синхронность дорожек.
+        while self.pending and (active or self.buffered - len(self.pending[0][1]) >= 0.15 * self.rate):
+            yield self._emit(active)
+
+    def finish(self):
+        while self.pending:
+            yield self._emit(False)
+
+
 class AudioRecorder:
-    def __init__(self, folder, backend=None, clock=time.time, rate=RATE, block_sec=BLOCK_SEC):
+    def __init__(self, folder, backend=None, clock=time.time, rate=RATE, block_sec=BLOCK_SEC, *, soften_mic=True):
         self.folder = Path(folder)
         self.backend = backend
         self.clock = clock
@@ -484,6 +547,8 @@ class AudioRecorder:
         self.block = max(1, int(rate * block_sec))
         self.running = False
         self.mic_muted = False          # «выключить мой голос в записи»: пока включено, дорожка микрофона тихая
+        self.soften_mic = soften_mic
+        self._mic_opened = False
         self.system_muted = False       # «не писать звук компьютера»: дорожка собеседников и системных звуков тихая
         self.muted_sec = {"mic": 0.0, "system": 0.0}
         self.muted_speech = False       # при выключенном микрофоне в записи слышна речь
@@ -567,6 +632,7 @@ class AudioRecorder:
 
     def set_mic_muted(self, value):
         """Микрофон в записи: True — вместо вашего голоса тишина (участники вас слышат как обычно)."""
+        self._mic_opened = self.mic_muted and not value
         self._set_muted("mic", value)
         self._muted_talk = 0.0
         self.muted_speech = False
@@ -625,6 +691,7 @@ class AudioRecorder:
             return
         track.device = getattr(source, "device", "")
         track.started = True
+        ducker = MicDucker(self.rate) if name == "mic" else None
         try:
             while self.running:
                 block = source.read(self.block)
@@ -637,11 +704,20 @@ class AudioRecorder:
                         if name == "mic":
                             self._watch_muted_speech(block)
                         block = np.zeros_like(block)
-                    self._queue.put((name, t, block))
+                    if ducker is None:
+                        self._queue.put((name, t, block))
+                    else:
+                        opened = self._mic_opened or not self.soften_mic
+                        self._mic_opened = False
+                        for item in ducker.feed(t, block, opened):
+                            self._queue.put(item)
         except Exception as e:
             if self.running:
                 track.interruption = track.error = f"{SOURCE_LABELS[name]}: запись прервалась ({describe_error(e)})"
         finally:
+            if ducker is not None:
+                for item in ducker.finish():
+                    self._queue.put(item)
             source.close()
 
     def _write_loop(self):

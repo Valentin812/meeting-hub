@@ -40,6 +40,7 @@ SYSTEM_PROMPT = """Ты — помощник по протоколировани
 Не выдумывай формулировки вроде «отменять не нужно», если этого нет в расшифровке.
 Не дублируй одну и ту же фразу в decisions и tasks без отдельного явного основания.
 В evidence приводи только короткую цитату, реально присутствующую в расшифровке.
+Для каждой задачи скопируй в evidence дословную фразу с поручением из одной реплики, без времени и имени говорящего.
 """
 
 MERGE_PROMPT = """Ты — помощник по протоколированию встреч на русском языке.
@@ -122,6 +123,110 @@ def split_transcript(text, limit=CHUNK_CHARS, overlap=OVERLAP_LINES):
 
 def _norm(s):
     return re.sub(r"[\W_]+", " ", str(s).lower()).strip()
+
+
+def task_sources(tasks, segments):
+    """Для каждой задачи — (индекс реплики, границы цитаты) или None.
+    У приблизительного совпадения границ нет. Смещения — в исходном тексте реплики.
+    Поиск локальный: учитывает и старые итоги без цитат, и повторную расшифровку."""
+    if not tasks or not segments:
+        return [None] * len(tasks)
+
+    def normalize(text):
+        return _norm(text or "").replace("ё", "е")
+
+    def terms(text):
+        # Начала слов: «проверить» / «проверю», «смета» / «смету».
+        return {word if word.isdecimal() else word[:4] for word in text.split()
+                if (len(word) >= 4 or word.isdecimal()) and word not in common}
+
+    common = {"надо", "нужно", "давайте", "чтобы", "будет", "только", "еще", "потом", "тогда", "можно"}
+
+    def query(task):
+        quote = normalize(re.sub(r"\[\d+:\d\d:\d\d\]\s*[^:\n]*:", " ", str(task.get("evidence") or "")))
+        title = normalize(task.get("task"))
+        evidence, action = terms(quote), terms(title)
+        details = (terms(normalize(task.get("owner"))) | terms(normalize(task.get("deadline")))) - action - evidence
+        return quote, title, evidence, action, details
+
+    queries = [query(task) for task in tasks]
+    lines = [" " + normalize(s.get("text")) + " " for s in segments]
+    locations = {}
+
+    def exact(i, phrase):
+        # Нормализация убрала знаки препинания. Вернёмся к исходным символам
+        # по номеру слова, в том числе если конец цитаты — в следующей реплике.
+        line = lines[i]
+        needle = " " + phrase + " "
+        if needle not in line:
+            line += lines[i + 1][1:]
+        first = line.count(" ", 0, line.index(needle))
+        spans = [m.span() for m in re.finditer(r"[^\W_]+", segments[i]["text"])]
+        if first >= len(spans):
+            return i, None
+        last = min(len(spans) - 1, first + phrase.count(" "))
+        return i, (spans[first][0], spans[last][1])
+
+    def index_words():
+        # Индекс только для слов из задач и только при отсутствии однозначной цитаты.
+        owners = set()
+        for _, _, evidence, action, details in queries:
+            owners.update(details)
+            for word in evidence | action | details:
+                locations[word] = set()
+        for i, line in enumerate(lines):
+            words = terms(line)
+            if owners:
+                words.update(owners & terms(normalize(segments[i].get("speaker"))))
+            for word in words:
+                if word in locations:
+                    locations[word].add(i)
+
+    def locate(quote, title, evidence, action, details):
+        matches = []
+        for phrase, keys in ((quote, evidence), (title, action)):
+            if " " not in phrase or not keys:
+                continue
+            needle = " " + phrase + " "
+            matches = [i for i, line in enumerate(lines) if needle in line]
+            if not matches and phrase == quote:
+                # Распознавание могло разрезать одну фразу на две реплики.
+                first = " " + phrase.split()[0] + " "
+                matches = [i for i in range(len(lines) - 1)
+                           if first in lines[i] and needle in lines[i] + lines[i + 1][1:]]
+            if len(matches) == 1:
+                return exact(matches[0], phrase)
+            if matches:
+                break
+
+        # При пересказе или повторе цитаты нужны несколько признаков.
+        # Один срок или одно имя сами по себе не доказывают, где дали задачу.
+        if not locations:
+            index_words()
+        candidates = set(matches)
+        if not matches:
+            seen = set()
+            for word in action | evidence | details:
+                candidates.update(seen & locations[word])
+                seen.update(locations[word])
+        best, index = 0, None
+        for i in candidates:
+            words = terms(lines[i])
+            hits = len(words & evidence)
+            main = len(words & action)
+            extra = len((words | terms(normalize(segments[i].get("speaker")))) & details) if details else 0
+            if not matches and hits < 2 and (main < 1 or main + extra < 2 or main * 3 < len(action)):
+                continue
+            score = 3 * hits + 2 * main + 2 * extra
+            if score > best:
+                best, index = score, i
+            elif score == best:
+                index = None  # при неоднозначности не отправляем к случайной реплике
+        if index is None:
+            return None
+        return exact(index, phrase) if matches else (index, None)
+
+    return [locate(*q) for q in queries]
 
 
 def clean_title(text, limit=70):
