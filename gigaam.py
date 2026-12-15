@@ -26,6 +26,7 @@ EXPECTED_BYTES = {"encoder.int8.onnx": 236_000_000, "decoder.onnx": 3_300_000, "
                   "tokens.txt": 200}
 COOLDOWN_SEC = 600
 MAX_PIECE_SEC = 20.0
+FRAME_SEC = 0.03
 
 
 class GigaAMError(Exception):
@@ -89,15 +90,24 @@ def download_model(base, progress=None, url=MODEL_URL, opener=urllib.request.url
 # ---------------------------------------------------------------------------
 # Нарезка по паузам
 # ---------------------------------------------------------------------------
-def split_speech(samples, rate=RATE, frame_sec=0.03, min_pause=0.45, max_len=MAX_PIECE_SEC, pad=0.15,
+def split_speech(samples, rate=RATE, frame_sec=FRAME_SEC, min_pause=0.45, max_len=MAX_PIECE_SEC, pad=0.15,
                  min_len=0.2):
     """Реплики по паузам: [(от, до)] в отсчётах. Длинные куски режутся в самом тихом месте."""
-    x = np.asarray(samples, dtype=np.float32)
     frame = int(frame_sec * rate)
-    n = len(x) // frame
+    n = len(samples) // frame
     if n == 0:
         return []
-    rms = np.sqrt((x[:n * frame].reshape(n, frame) ** 2).mean(axis=1))
+    # Порог и тихие места определяются по всей записи, но хранить для этого
+    # достаточно одного числа на 30 мс. Стыки блоков не режут слова.
+    if isinstance(samples, tr.WavChannel) and samples.rms_frame == frame:
+        rms = samples.rms
+    else:
+        rms = np.empty(n, dtype=np.float32)
+        step = max(1, tr.BLOCK_SAMPLES // frame)
+        for a in range(0, n, step):
+            b = min(a + step, n)
+            x = np.asarray(samples[a * frame:b * frame], dtype=np.float32)
+            rms[a:b] = tr.frame_rms(x, frame)
     thr = max(0.004, 0.12 * float(np.percentile(rms, 90)))
     voiced = np.flatnonzero(rms > thr)
     if len(voiced) == 0:
@@ -120,7 +130,7 @@ def split_speech(samples, rate=RATE, frame_sec=0.03, min_pause=0.45, max_len=MAX
             pieces.append((a, cut))
             a = cut
         pieces.append((a, b))
-    return [(a * frame, min(len(x), b * frame)) for a, b in pieces if (b - a) * frame_sec >= min_len]
+    return [(a * frame, b * frame) for a, b in pieces if (b - a) * frame_sec >= min_len]
 
 
 def polish(text):
@@ -138,6 +148,7 @@ def polish(text):
 class GigaAM:
     name = "gigaam"
     size = "gigaam"
+    wav_frame = int(RATE * FRAME_SEC)
 
     def __init__(self, base_dir, threads=2, *, dictating=False):
         self.base_dir, self.threads = Path(base_dir), threads
@@ -178,7 +189,7 @@ class GigaAM:
 
     def transcribe(self, samples, language="ru", should_stop=None):
         self.load()
-        x = np.asarray(samples, dtype=np.float32)
+        x = samples if isinstance(samples, tr.WavChannel) else np.asarray(samples, dtype=np.float32)
         if self.dictating:
             # Короткое окно диктовки уже выделено из потока. Повторный порог по
             # громкости отрезал тихую речь и короткие ответы целиком.
@@ -240,6 +251,8 @@ def dictation_words(result, duration):
 class GigaAMWithFallback:
     """Основной движок GigaAM; при ошибке (нет модели, нет сети, сбой) — Whisper. Не-русский язык — сразу Whisper."""
 
+    wav_frame = GigaAM.wav_frame
+
     def __init__(self, primary, fallback, notify=None, clock=time.time):
         self.primary, self.fallback, self.notify, self.clock = primary, fallback, notify, clock
         self.name = "gigaam"
@@ -283,10 +296,8 @@ class GigaAMWithFallback:
         self.fallback.load()
 
     def transcribe(self, samples, language="ru", should_stop=None):
-        if language not in ("ru", "", None):
-            self.name = "local"
-            return self.fallback.transcribe(samples, language, should_stop)
-        if self._using_primary():
+        russian = language in ("ru", "", None)
+        if russian and self._using_primary():
             try:
                 result = self.primary.transcribe(samples, language, should_stop)
                 self.name = "gigaam"
@@ -295,5 +306,7 @@ class GigaAMWithFallback:
                 if isinstance(e, tr.Cancelled):
                     raise
                 self._fail(str(e) if isinstance(e, GigaAMError) else f"{type(e).__name__}: {e}")
-        self.name = "local (запасной)"
+        self.name = "local (запасной)" if russian else "local"
+        if isinstance(samples, tr.WavChannel):
+            samples = samples.as_array()
         return self.fallback.transcribe(samples, language, should_stop)

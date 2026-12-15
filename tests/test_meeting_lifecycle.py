@@ -2,6 +2,7 @@
 import json
 import queue
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +32,128 @@ class Lifecycle(unittest.TestCase):
                      "record_meetings", "auto_detect", "start_recording", "google_calendar"):
             setattr(a, name, mock.Mock())
         a.record_meetings.get.return_value = a.auto_detect.get.return_value = False
+
+    def test_old_search_cannot_override_new_results_or_open_them(self):
+        import ui_main
+        a = self.a
+        a._record_meta, a.rec_folder = {}, Path(self.enterContext(tempfile.TemporaryDirectory()))
+        a._search_job = a._search_stop = None
+        a._show_records, a._open_result = mock.Mock(), mock.Mock()
+        with mock.patch.object(ui_main.daily, "search_hits", side_effect=[{"old": {}}, {"new": {}}]):
+            a._load_records("первый")
+            old, args = a._ui_calls.get(timeout=3)
+            a._cancel_search()
+            a._load_records("второй")
+            a._open_pending = True
+            latest, result = a._ui_calls.get(timeout=3)
+            old(*args)
+            a._show_records.assert_not_called()
+            a._open_result.assert_not_called()
+            latest(*result)
+        a._show_records.assert_called_once_with([], "второй", {"new": {}})
+        a._open_result.assert_called_once()
+
+    def test_catch_up_queues_missing_work_in_one_batch_and_preserves_manual_requests(self):
+        a = self.a
+        a.rec_folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        a._record_meta = {}
+        a.auto_transcribe, a.auto_summary = mock.Mock(), mock.Mock()
+        a.auto_transcribe.get.return_value = a.auto_summary.get.return_value = True
+        a.transcribe_queue, a._pause_transcription = mock.Mock(), mock.Mock(return_value=False)
+        a._journal_note, a.start_analysis = mock.Mock(), mock.Mock()
+        paths = [a.rec_folder / f"20261201_10000{i}.wav" for i in range(6)]
+        active, manual, first, second, ready, audio = paths
+        for wav in paths:
+            wav.with_suffix(".json").write_text('{"duration_sec":60}', encoding="utf-8")
+            wav.touch()
+            if wav != audio:
+                wav.with_suffix(".txt").write_text(wav.stem, encoding="utf-8")
+                wav.with_suffix(".transcript.json").write_text("{}", encoding="utf-8")
+        a.summary_path(ready).write_text("{}", encoding="utf-8")
+        a.analysis_running, a.analysis_source = True, active
+        a.summary_jobs = [(manual, False)]
+        with mock.patch.object(app.tr_mod.LocalWhisper, "available", return_value=(True, "")):
+            a.catch_up_transcription()
+            a.refresh_records.assert_called_once()
+            self.assertEqual(len(a.refresh_records.call_args.kwargs["items"]), len(paths))
+            a.catch_up_transcription()
+        a.transcribe_queue.return_value.add.assert_called_once_with(audio)
+        a.start_analysis.assert_not_called()
+        self.assertEqual(a.summary_jobs, [(manual, False), (second, True), (first, True)])
+        a.analysis_running, a.analysis_source = False, None
+        a._next_summary()
+        a.start_analysis.assert_called_once_with(manual.stem, app.DEFAULT_MODEL, automatic=False)
+        self.assertEqual(a.analysis_source, manual)
+
+    def prepare_meeting(self):
+        a = self.a
+        a._protocol_jobs, a._protocol_busy = {}, False
+        a._source_cache = {}
+        a.open_path, a._journal_note, a.toast = mock.Mock(), mock.Mock(), mock.Mock()
+        a.crm_configured = mock.Mock(return_value=False)
+        a.selected = Path(self.enterContext(tempfile.TemporaryDirectory())) / "call.wav"
+        a.summary_path(a.selected).write_text('{"summary":["Итоги"]}', encoding="utf-8")
+        return a.selected
+
+    def test_only_latest_word_report_opens_after_edit_and_double_click(self):
+        a, wav = self.a, self.prepare_meeting()
+        with mock.patch.object(app.report_mod, "prepare_docx", side_effect=[b"old", b"new"]) as build:
+            a.make_protocol(wav, notify="Готово")
+            old, args = a._ui_calls.get(timeout=3)
+            a.open_protocol()
+            a.open_protocol()
+            wav.with_suffix(".json").write_text('{"title":"Новое название"}', encoding="utf-8")
+            a.make_protocol(wav)
+            old(*args)
+            a.open_path.assert_not_called()
+            path = app.report_mod.docx_path(wav)
+            self.assertFalse(path.exists())
+            ready, args = a._ui_calls.get(timeout=3)
+            ready(*args)
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(path.read_bytes(), b"new")
+        a.open_path.assert_called_once_with(path)
+        a.toast.assert_called_once_with("Готово", path)
+        self.assertFalse(a._protocol_jobs or a._protocol_busy)
+
+    def test_deleted_meeting_does_not_get_a_late_word_report(self):
+        a, wav = self.a, self.prepare_meeting()
+        a.player, a._full_title = None, "Встреча"
+        with mock.patch.object(app.report_mod, "prepare_docx", return_value=b"data"), \
+                mock.patch.object(app.messagebox, "askyesno", return_value=True):
+            a.open_protocol()
+            ready, args = a._ui_calls.get(timeout=3)
+            a.delete_meeting(wav)
+            ready(*args)
+        self.assertFalse(list(wav.parent.iterdir()))
+        a.open_path.assert_not_called()
+        self.assertFalse(a._protocol_jobs or a._protocol_busy)
+
+    def test_word_failure_opens_html_and_runs_next_job(self):
+        a, wav = self.a, self.prepare_meeting()
+        other = wav.with_name("next.wav")
+        a.summary_path(other).write_text('{"summary":["Ещё встреча"]}', encoding="utf-8")
+        with mock.patch.object(app.report_mod, "prepare_docx", side_effect=[RuntimeError(), b"ok"]):
+            a.open_protocol()
+            a.make_protocol(other)
+            for _ in range(2):
+                fn, args = a._ui_calls.get(timeout=3)
+                fn(*args)
+        a.open_path.assert_called_once_with(app.report_mod.protocol_paths(wav)[0])
+        self.assertEqual(app.report_mod.docx_path(other).read_bytes(), b"ok")
+
+    def test_locked_word_file_keeps_original_and_opens_html(self):
+        a, wav = self.a, self.prepare_meeting()
+        path = app.report_mod.docx_path(wav)
+        with mock.patch.object(app.report_mod, "prepare_docx", return_value=b"replacement"), \
+                mock.patch.object(app.report_mod, "save_docx", side_effect=PermissionError):
+            a.open_protocol()
+            path.write_bytes(b"locked")
+            ready, args = a._ui_calls.get(timeout=3)
+            ready(*args)
+        self.assertEqual(path.read_bytes(), b"locked")
+        a.open_path.assert_called_once_with(app.report_mod.protocol_paths(wav)[0])
+        self.assertFalse(a._protocol_jobs or a._protocol_busy)
 
     def test_journal_failure_does_not_block_stop_and_restores(self):
         a = self.a
@@ -108,6 +231,65 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(data["title"], "Своё" if manual else "Календарь")
                 self.assertTrue(data["confidential"])
 
+    def test_streamed_answer_follows_the_open_chat_without_disk_reads(self):
+        a = self.a
+        a.selected = Path("call.wav")
+        a.chat_busy, a.chat_histories = False, {}
+        a.cloud_chat_on = mock.Mock(return_value=True)
+        a.is_confidential = mock.Mock(return_value=True)
+        a.chat_log, a.chat_note, a.chat_game = mock.Mock(), mock.Mock(), mock.Mock()
+        a._write, a._chat_write = mock.Mock(), mock.Mock()
+        a._section_images = {}
+        a.render_chat(confidential=False, has_audio=True)
+        a._chat_piece(("call.wav", True), "Ответ")
+        a.chat_busy = True
+        a.render_chat(confidential=True, has_audio=True)
+        a._chat_piece(("call.wav", True), "из другого диалога")
+        a._chat_write.assert_called_once_with("Ответ")
+        a.is_confidential.assert_not_called()
+        self.assertEqual(a._chat_key(), ("call.wav", False))
+        a.is_confidential.assert_called_once_with(a.selected)
+
+    def test_analysis_and_voice_corrections_share_model_until_idle(self):
+        import voices
+        a = self.a
+        a.data_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        a._voice_lock = threading.Lock()
+        a._embedder = a._voice_idle_job = a.selected = None
+        a._voice_users = 0
+        a._journal_note = mock.Mock()
+        wav = a.data_dir / "call.wav"
+        analyzed, fixed = mock.Mock(), mock.Mock()
+
+        def finish():
+            fn, args = a._ui_calls.get(timeout=3)
+            fn(*args)
+
+        with mock.patch.object(voices, "available", return_value=(True, "")), \
+                mock.patch.object(voices, "model_ready", return_value=True), \
+                mock.patch.object(voices, "Embedder") as load, \
+                mock.patch.object(voices, "analyze", return_value={"clusters": []}) as analyze, \
+                mock.patch.object(voices, "reassign_segments", side_effect=[None, RuntimeError("ошибка"), None]) as reassign:
+            a.run_voices(wav, then=analyzed)
+            a._run_reassign(wav, [0], "Иван", quiet=True, then=fixed)
+            finish()
+            a.root.after.assert_not_called()
+            finish()
+            analyzed.assert_called_once()
+            fixed.assert_called_once_with("")
+            self.assertIs(analyze.call_args.args[1], reassign.call_args.args[3])
+            self.assertFalse(a.voice_busy())
+            a._run_reassign(wav, [1], "Иван", quiet=True, then=fixed)
+            a.root.after_cancel.assert_called_once()
+            finish()
+            fixed.assert_called_with("ошибка")
+            load.assert_called_once()
+            a.root.after.call_args.args[1]()
+            self.assertIsNone(a._embedder)
+            a._run_reassign(wav, [2], "Иван", quiet=True, then=fixed)
+            finish()
+            self.assertEqual(load.call_count, 2)
+
     def test_broken_metadata_prevents_external_sync_and_reusing_local_chat(self):
         a = self.a
         a.settings["kanban_token"] = "mock"
@@ -133,6 +315,7 @@ class DictationFlow(unittest.TestCase):
         a._ui_calls = queue.Queue()
         a._dictation_sessions, a._dictation_pending = {}, []
         a._dictation_busy = False
+        a._dictation_idle_job = None
         a._last_dictation = ""
         a.log, a.root, a.toast, a._journal_note = (mock.Mock() for _ in range(4))
         a._dictation_engine = mock.Mock()
@@ -293,3 +476,29 @@ class DictationFlow(unittest.TestCase):
             self.assertIsNone(a._asr_language())
             self.assertTrue(a._dictation_engine.dictating)
             self.assertFalse(a.make_asr_engine().dictating)
+
+    def test_dictation_loads_on_demand_reuses_then_releases_idle_model(self):
+        a = self.a
+        del a._warm_dictation_engine
+        a._dictation_engine = None
+        a.make_asr_engine = mock.Mock(side_effect=lambda **kw: mock.Mock())
+        with mock.patch.object(app.dictation, "supported", return_value=True), \
+                mock.patch.object(app.dictation, "HotkeyListener"):
+            a.setup_dictation()
+            a.make_asr_engine.assert_not_called()
+            for _ in range(2):
+                self.start()
+                self.assertIsNone(a._dictation_idle_job)
+                a._dictation_engine.transcribe.return_value = [{"text": "Да."}]
+                a._finish_dictation()
+                self.finish_job()
+                self.assertIsNotNone(a._dictation_idle_job)
+            a.make_asr_engine.assert_called_once_with(dictating=True)
+            a.root.after.call_args.args[1]()
+            self.assertIsNone(a._dictation_engine)
+            a.settings["dictation_prewarm"] = True
+            a.setup_dictation()
+            self.assertEqual(a.make_asr_engine.call_count, 2)
+            a.settings["dictation_enabled"] = False
+            a.setup_dictation()
+            self.assertIsNone(a._dictation_engine)

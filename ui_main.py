@@ -154,11 +154,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         body.add(workspace, weight=1)
 
         # При перетаскивании разделителя оставляем место кнопкам и обеим шкалам.
+        def clamp_sidebar(pos):
+            limit = body.winfo_width() - round(570 * k)
+            return max(round(278 * k), min(pos, limit))
+
         def fit_sidebar():
             if not self.reading and body.winfo_width() > 1:
                 pos = body.sashpos(0)
-                limit = body.winfo_width() - round(570 * k)
-                width = max(round(278 * k), min(pos, limit))
+                width = clamp_sidebar(pos)
                 if width != pos:
                     body.sashpos(0, width)
 
@@ -183,6 +186,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.read_btn.pack(side="right", padx=(0, 16))
         root.bind("<F11>", self.toggle_reading)
         root.bind("<Escape>", self._exit_reading)
+        widgets.sash_preview(body, clamp_sidebar)
         self._header = header
         # Звук и уровни живут в одной строке. Они не могут вытеснить «Остановить».
         self._activity = ttk.Frame(workspace, padding=(18, 0, 20, 9))
@@ -227,12 +231,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.search_entry.bind("<Return>", self._open_result)
         self.search_entry.bind("<Down>", self._open_result)
         root.bind("<Control-KeyPress>", self._search_shortcut, add="+")
-        self._search_job = None
         self.search_var.trace_add("write", self._on_search)
         top = ttk.Frame(left, style="Side.TFrame")
         top.pack(fill="x", pady=(0, 4))
         ttk.Label(top, text="Встречи", style="Side.H2.TLabel").pack(side="left", padx=(8, 6))
-        self.list_count = ttk.Label(top, style="Side.Small.TLabel")
+        self.list_count = ttk.Label(top, text="Загрузка…", style="Side.Small.TLabel")
         self.list_count.pack(side="left")
         self.add_btn = ttk.Button(top, text="＋ Добавить файл", width=0, style="Add.Side.TButton", command=self.add_files)
         self.add_btn.pack(side="right")
@@ -312,12 +315,15 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self._p_job = None
         self._clip_job = None
         self._segments = []
+        self._transcript_pending = None
+        self._source_cache = {}
 
         self.action_bar = tk.Frame(self.detail, bg=pal["select"], padx=14, pady=10)
         self.action_text = tk.Label(self.action_bar, text="", bg=pal["select"], fg=pal["select_fg"],
                                     font=(theme.FONT, 10), anchor="w", justify="left")
         self.action_text.pack(side="left", fill="x", expand=True)
-        self.action_btn = ttk.Button(self.action_bar, text="", style="Accent.TButton")
+        # У Tk каждая новая команда остаётся зарегистрированной до удаления кнопки.
+        self.action_btn = ttk.Button(self.action_bar, text="", style="Accent.TButton", command=lambda: self._action_cmd())
         self.action_btn.pack(side="right")
 
         self.detail_nb = ttk.Notebook(self.detail, style="Meeting.TNotebook")
@@ -329,7 +335,9 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             doc.tag_bind("task_link", "<ButtonRelease-1>", self._open_task_source)
             doc.tag_bind("task_link", "<Enter>", lambda e: e.widget.configure(cursor="hand2"))
             doc.tag_bind("task_link", "<Leave>", lambda e: e.widget.configure(cursor=""))
-        self.tr_text = self._text_tab(self.detail_nb, "Расшифровка")
+        self._tr_match = None
+        self._tr_search_pending = False
+        self.tr_text = self._text_tab(self.detail_nb, "Расшифровка", self._highlight_visible)
         self.fix_bar = ttk.Frame(self.tr_text.master)
         ttk.Button(self.fix_bar, text="Исправить голос…", command=self.fix_selected_voice).pack(side="right")
         hint = ttk.Label(self.fix_bar, text="Нажмите реплику, чтобы послушать. Для исправления выделите текст.",
@@ -360,16 +368,17 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.empty_hint = ttk.Label(self.empty, style="Muted.TLabel", wraplength=420, justify="left")
         self.empty_hint.pack(fill="x", pady=(8, 16))
         self.empty_hint.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(100, min(520, e.width - 4))))
-        self.empty_action = ttk.Button(self.empty)
+        self.empty_action = ttk.Button(self.empty, command=lambda: self.clear_search() if self.search_query()
+                                       else self.add_files())
         self.empty_action.pack(anchor="w")
         self._appearance = None
         self.selected = None
-        self.refresh_records()
+        self.read_btn.state(["disabled"])
 
-    def _text_tab(self, nb, title):
+    def _text_tab(self, nb, title, on_scroll=None):
         frame = ttk.Frame(nb, style="Paper.TFrame", padding=8)
         nb.add(frame, text=title, padding=(0, 8, 0, 0))
-        return widgets.document(frame, self.pal)
+        return widgets.document(frame, self.pal, on_scroll)
 
     def _set_meeting_images(self):
         self._tab_images, self._section_images, self._tools = widgets.meeting_images(self.root, self.pal)
@@ -459,15 +468,21 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     def _open_result(self, _e=None):
         if self._search_job is not None:
             self.refresh_records()
+        if self._search_stop is not None:
+            self._open_pending = True
+            return "break"
         if self.selected:
             self.records_tree.canvas.focus_set()
             if self.search_query():
-                for text in (self.sum_text, self.task_text, self.tr_text):
+                for text in (self.sum_text, self.task_text):
                     matches = text.tag_nextrange("found", "1.0")
                     if matches:
                         self.detail_nb.select(text.master)
                         text.see(matches[0])
-                        break
+                        return "break"
+                self._find_in_transcript(reveal=True)
+                if self._tr_match:
+                    self.detail_nb.select(self.tr_text.master)
         return "break"
 
     def _search_placeholder(self, show):
@@ -496,9 +511,45 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.clear_btn.pack(side="right", before=self.search_entry, padx=(6, 0))
         else:
             self.clear_btn.pack_forget()
+        self._cancel_search()
+        self._open_pending = False
+        self._search_job = self.root.after(150 if self.search_query() else 0, self.refresh_records)
+
+    def _cancel_search(self):
         if self._search_job is not None:
             self.root.after_cancel(self._search_job)
-        self._search_job = self.root.after(300, self.refresh_records)
+            self._search_job = None
+        if self._search_stop is not None:
+            self._search_stop.set()
+            self._search_stop = None
+
+    def _load_records(self, query):
+        """Первое чтение и поиск — в фоне. У каждого запроса своя копия индекса."""
+        stop = self._search_stop = threading.Event()
+        cache = self._record_meta.copy()
+
+        def finish(items, hits):
+            # Могли уже стереть запрос или даже набрать его заново.
+            if stop is not self._search_stop:
+                return
+            self._search_stop = None
+            self._record_meta = cache
+            pending, self._open_pending = self._open_pending, False
+            self._show_records(items, query, hits)
+            if pending:
+                self._open_result()
+
+        def worker():
+            try:
+                items = rec_mod.list_recordings(self.rec_folder, meta_cache=cache)
+                hits = daily.search_hits(self.rec_folder, query, items=items, cancelled=stop.is_set) if query else None
+            except Exception:
+                self.log.exception("Ошибка чтения списка встреч")
+                items, hits = [], {}
+            if not stop.is_set():
+                self._ui_calls.put((finish, (items, hits)))
+
+        threading.Thread(target=worker, name="meeting-search", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Список встреч
@@ -512,47 +563,61 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         return {"готовлю итоги": "итоги…", "итоги в очереди": "очередь", "в очереди": "очередь",
                 "ждёт конца встречи": "пауза"}.get(state, "модель" if state.startswith("модель") else "в работе")
 
-    def meeting_state(self, item):
+    @staticmethod
+    def _progress_text(st):
+        s = st["state"]
+        if s == "running":
+            return f"расшифровка {int(st['progress'] * 100)}%"
+        if s == "downloading":
+            return f"модель {int(st.get('downloaded_mb') or 0)} МБ"
+        if s in ("queued", "loading"):
+            return "в очереди"
+        if s == "paused":
+            return "ждёт конца встречи"
+
+    def meeting_state(self, item, queued=None):
         """(текст состояния, ключ состояния)."""
         wav = item["path"]
         st = getattr(self, "tq", None) and self.tq.status.get(str(wav))
-        s = st["state"] if st else ""
-        if s == "running":
-            return f"расшифровка {int(st['progress'] * 100)}%", "busy"
-        if s == "downloading":
-            return f"модель {int(st.get('downloaded_mb') or 0)} МБ", "busy"
-        if s in ("queued", "loading"):
-            return "в очереди", "busy"
-        if s == "paused":
-            return "ждёт конца встречи", "busy"
+        progress = st and self._progress_text(st)
+        if progress:
+            return progress, "busy"
         if self.analysis_source is not None and str(self.analysis_source) == str(wav):
             return "готовлю итоги", "busy"
-        if any(str(w) == str(wav) for w, _a in self.summary_jobs):
+        if queued is None:
+            queued = {w for w, _ in self.summary_jobs}
+        if wav in queued:
             return "итоги в очереди", "busy"
-        if s == "error":
+        if st and st["state"] == "error":
             return "ошибка", "error"
-        if self.summary_path(wav).exists():
+        if item["has_summary"]:
             return "итоги готовы", "done"
-        if tr_mod.has_transcript(wav):
+        if item["has_transcript"]:
             return "есть расшифровка", "text"
         return "только запись", "audio"
 
-    def refresh_records(self):
+    def refresh_records(self, *, items=None):
         if not hasattr(self, "records_tree"):
             return
-        if self._search_job is not None:
-            self.root.after_cancel(self._search_job)
-            self._search_job = None
+        self._cancel_search()
         query = self.search_query()
-        hits = daily.search_hits(self.rec_folder, query) if query else None
-        items = rec_mod.list_recordings(self.rec_folder)
+        if query:
+            self.list_count.configure(text="Поиск…")
+            self._load_records(query)
+        else:
+            if items is None:
+                items = rec_mod.list_recordings(self.rec_folder, meta_cache=self._record_meta)
+            self._show_records(items, "", None)
+
+    def _show_records(self, items, query, hits):
         rows = []
         words = self.privacy_words()
+        queued = {w for w, _ in self.summary_jobs}
         for it in items:
             stem = it["path"].stem
             if hits is not None and stem not in hits:
                 continue
-            state, key = self.meeting_state(it)
+            state, key = self.meeting_state(it, queued)
             chip = self.SHORT.get(key) or self.busy_chip(state)
             info = " · ".join(x for x in (clock(stem), dur_text(it.get("duration_sec"))) if x)
             if hits is not None and hits.get(stem, {}).get("snippet"):
@@ -563,7 +628,9 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                          "info": info, "chip": chip, "key": key})
         lst = self.records_tree
         lst.set_rows(rows)
-        self.list_count.config(text=f"{len(rows)} из {len(items)}" if query else str(len(rows)))
+        count = f"{len(rows)} из {len(items)}" if query else str(len(rows))
+        if self.list_count.cget("text") != count:
+            self.list_count.config(text=count)
         sel = str(self.selected) if self.selected is not None else None
         if sel is None or not lst.exists(sel):
             last = str(self.rec_folder / (str(self.settings.get("last_selected", "")) + ".wav"))
@@ -571,13 +638,26 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.selected = Path(sel) if sel else None
         if sel:
             lst.select(sel)
-        self.read_btn.state(["!disabled"] if sel else ["disabled"])
+        if self.read_btn.instate(["disabled"]) == bool(sel):
+            self.read_btn.state(["!disabled"] if sel else ["disabled"])
         self.show_meeting(self.selected)
 
     def meeting_rows(self):
         return self.records_tree.rows()
 
+    def _refresh_progress(self):
+        """На каждом шаге меняются только метка и строка прогресса. Новые файлы
+        и конечное состояние покажет _transcribed по уведомлению из очереди."""
+        for iid, st in self.tq.status.items():
+            state = self._progress_text(st)
+            if not state:
+                continue
+            self.records_tree.set_progress(iid, self.busy_chip(state))
+            if self.selected is not None and str(self.selected) == iid:
+                self._fill_action(self.selected, state, "busy")
+
     def on_meeting_selected(self, iid=None):
+        self._open_pending = False
         iid = iid or self.records_tree.selected
         if not iid:
             return
@@ -598,12 +678,12 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             if self.search_query():
                 self.empty_title.config(text="Встречи не найдены")
                 self.empty_hint.config(text="Проверьте написание или попробуйте меньше слов.")
-                self.empty_action.config(text="Сбросить поиск", command=self.clear_search)
+                self.empty_action.config(text="Сбросить поиск")
             else:
                 self.empty_title.config(text="Здесь появятся ваши встречи")
                 self.empty_hint.config(text="Начните запись кнопкой «Записать» или добавьте готовый аудио- "
                                        "или видеофайл. Автоматическую запись можно настроить в разделе «Основные».")
-                self.empty_action.config(text="Добавить файл", command=self.add_files)
+                self.empty_action.config(text="Добавить файл")
             self.empty.pack(fill="both", expand=True)
             self._shown = None
             return
@@ -611,26 +691,33 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         if not self.detail.winfo_ismapped():
             self.detail.pack(fill="both", expand=True)
         wav = Path(wav)
-        meta = privacy.read_meta(wav)
-        item = {"path": wav, **meta}
-        state, key = self.meeting_state(item)
-        summary_mtime = self._mtime(self.summary_path(wav))
-        tr_mtime = self._mtime(tr_mod.output_paths(wav)[1])
-        signature = (str(wav), state, summary_mtime, tr_mtime, self._mtime(wav.with_suffix(".json")))
+        summary_path = self.summary_path(wav)
+        txt, tr_json = tr_mod.output_paths(wav)
+        summary_version = rec_mod.file_signature(summary_path)
+        tr_version = rec_mod.file_signature(tr_json)
+        has_text = bool(tr_version and txt.exists())
+        has_summary = bool(summary_version)
+        has_audio = wav.exists()
+        state, key = self.meeting_state({"path": wav, "has_summary": has_summary, "has_transcript": has_text})
+        meta_version = rec_mod.file_signature(wav.with_suffix(".json"))
+        signature = (str(wav), key, summary_version, tr_version, meta_version, has_audio, has_text)
         if not force and signature == getattr(self, "_shown", None):
+            if key == "busy":
+                self._fill_action(wav, state, key)
             if self.search_query() != self._highlighted_query:
                 self._highlight_search()
             return
         self._shown = signature
+        meta = rec_mod.display_meta(wav, self._record_meta, meta_version)
         stem = wav.stem
-        self._full_title = display_title(item)
+        self._full_title = display_title(meta)
         when = f"{day_label(stem)}, {clock(stem)}" if clock(stem) else stem
         parts = [when, dur_text(meta.get("duration_sec"))]
         if meta.get("meeting") and meta["meeting"] not in self._full_title:
             parts.append(meta["meeting"])
-        if meta.get("audio_deleted") or not wav.exists():
+        if meta.get("audio_deleted") or not has_audio:
             parts.append("аудио удалено" if meta.get("audio_deleted") else "нет аудио")
-        closed = self.is_confidential(wav)
+        closed = privacy.is_confidential(meta, self.privacy_words())
         self.confidential.set(closed)
         if meta.get("metadata_error"):
             parts.append("🔒 Описание не читается: только локальная обработка")
@@ -650,47 +737,92 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.d_desc.grid()
         else:
             self.d_desc.grid_remove()
-        self._player_show(wav, meta)
-        self.proto_btn.state(["!disabled"] if tr_mod.has_transcript(wav) or self.summary_path(wav).exists()
-                             else ["disabled"])
-        self._fill_more_menu(wav)
+        self._player_show(wav if has_audio else None, meta)
+        self.proto_btn.state(["!disabled"] if has_text or has_summary else ["disabled"])
+        self._fill_more_menu(wav, has_text, has_summary, has_audio)
         self._fill_action(wav, state, key)
-        result = read_json(self.summary_path(wav))
+        result = read_json(summary_path) if has_summary else None
         tasks = [t for t in (result or {}).get("tasks") or [] if isinstance(t, dict)]
-        segments = self._render_transcript(wav)
-        self._task_targets = [self._task_target(source, segments) for source in task_sources(tasks, segments)]
+        transcript = read_json(tr_json) if tr_version else None
+        segments = (transcript or {}).get("segments") or []
+        self._prepare_transcript(segments, has_audio)
+        self._task_targets = self._locate_tasks(wav, (summary_version, tr_version), tasks, segments)
         linked = list(zip(tasks, self._task_targets))
         self._render_summary(result, linked, key)
         self._render_tasks(linked, bool(result))
         self._highlight_search()
-        self.render_voices(wav)
-        self.render_chat()
+        # У каждого голоса десятки виджетов. Строим их только при открытии вкладки.
+        self._voices_pending = wav
+        self._show_voices()
+        self.render_chat(confidential=closed, has_audio=has_audio)
 
     def _highlight_search(self):
         """Подсветить совпадения во всех документах встречи, не перезагружая их при вводе."""
         query = self._highlighted_query = self.search_query()
+        patterns = self._search_patterns = list(dict.fromkeys(daily._patterns(query)))
+        self._tr_match = self._search_window = None
+        self._tr_search_pending = bool(patterns)
         for text in (self.sum_text, self.task_text, self.tr_text):
             text.tag_remove("found", "1.0", "end")
-            for pat in daily._patterns(query):
-                idx = "1.0"
-                while True:
-                    idx = text.search(pat, idx, stopindex="end", nocase=True)
-                    if not idx:
-                        break
-                    end = text.index(f"{idx}+{len(pat) - 1}c wordend")
-                    text.tag_add("found", idx, end)
-                    idx = end
-            text.tag_raise("found")
-            text.tag_raise("now_word")
-            text.tag_raise("sel")
-            first = text.tag_nextrange("found", "1.0")
-            if first:
-                text.see(first[0])
+            if patterns:
+                text.tag_raise("found")
+                text.tag_raise("now_word")
+                text.tag_raise("sel")
+            if text is self.tr_text:
+                if text.winfo_ismapped():
+                    self._find_in_transcript()
+            elif patterns:
+                self._tag_matches(text, "1.0", "end")
+                first = text.tag_nextrange("found", "1.0")
+                if first:
+                    text.see(first[0])
+
+    def _find_in_transcript(self, *, reveal=False):
+        """Ищем при открытии вкладки или по Enter, если в итогах и задачах совпадений нет."""
+        self._ensure_transcript()
+        if not self._tr_search_pending and not (reveal and self._tr_match):
+            return
+        text = self.tr_text
+        if not self._tr_match:
+            # Нужна только первая позиция. Все остальные подсвечиваем при прокрутке.
+            for pat in self._search_patterns:
+                match = text.search(pat, "1.0", stopindex=self._tr_match or "end", nocase=True)
+                if match:
+                    self._tr_match = match
+        # До первого Map ширина текста — один пиксель. Иначе see() вхолостую
+        # рассчитывает переносы по одному символу, а потом повторяет всё заново.
+        self._tr_search_pending = bool(self._tr_match) and not text.winfo_ismapped()
+        if self._tr_match and not self._tr_search_pending:
+            text.see(self._tr_match)
+            self._highlight_visible()
+
+    def _tag_matches(self, text, start, end):
+        for pat in self._search_patterns:
+            # В tkinter.Text.search нет ключа -all. Один вызов Tk на все совпадения.
+            matches = text.tk.call(text, "search", "-all", "-nocase", "--", pat, start, end)
+            if matches:
+                ranges = []
+                for idx in matches:
+                    ranges.extend((idx, f"{idx}+{len(pat) - 1}c wordend"))
+                text.tag_add("found", *ranges)
+
+    def _highlight_visible(self):
+        """Переносим подсветку вместе с прокруткой, с запасом на несколько шагов колеса."""
+        text = self.tr_text
+        if not self._tr_match or not text.winfo_ismapped():
+            return
+        top = int(text.index("@0,0").split(".")[0])
+        bottom = int(text.index(f"@0,{text.winfo_height()}").split(".")[0])
+        if self._search_window and self._search_window[0] <= top and bottom < self._search_window[1]:
+            return
+        start, end = self._search_window = max(1, top - 20), bottom + 21
+        text.tag_remove("found", "1.0", "end")
+        self._tag_matches(text, f"{start}.0", f"{end}.0")
 
     @staticmethod
     def _mtime(path):
         try:
-            return Path(path).stat().st_mtime
+            return Path(path).stat().st_mtime_ns
         except OSError:
             return 0
 
@@ -719,41 +851,44 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             text = "Итогов ещё нет."
             cmd, label = (lambda: self.request_summary(wav, automatic=False)), "Подготовить итоги"
         if text:
-            self.action_text.config(text=text)
+            if self.action_text.cget("text") != text:
+                self.action_text.config(text=text)
             if cmd:
-                self.action_btn.config(text=label, command=cmd)
-                self.action_btn.pack(side="right")
+                self._action_cmd = cmd
+                if self.action_btn.cget("text") != label:
+                    self.action_btn.config(text=label)
+                if not self.action_btn.winfo_manager():
+                    self.action_btn.pack(side="right")
             else:
                 self.action_btn.pack_forget()
-            if not self.action_bar.winfo_ismapped():
+            if not self.action_bar.winfo_manager():
                 self.action_bar.pack(fill="x", before=self.detail_nb, pady=(12, 0))
         else:
             self.action_bar.pack_forget()
 
-    def _fill_more_menu(self, wav):
+    def _fill_more_menu(self, wav, has_text, has_summary, has_audio):
         m = self.more_menu
         m.delete(0, "end")
-        has_text = tr_mod.has_transcript(wav)
         m.add_command(label="Изменить название и описание…", accelerator="F2", command=lambda: self.edit_details(wav))
-        if self.summary_path(wav).exists():
+        if has_summary:
             m.add_command(label="Копировать итоги", command=lambda: self._copy_document(self.sum_text))
         if has_text:
             m.add_command(label="Копировать расшифровку", command=lambda: self._copy_document(self.tr_text))
         m.add_separator()
         if has_text:
             m.add_command(label="Подготовить итоги заново", command=lambda: self.request_summary(wav, rerun=True))
-        if wav.exists():
+        if has_audio:
             m.add_command(label="Расшифровать заново", command=lambda: self.transcribe_files([wav], force=True))
         if has_text:
             m.add_command(label="Протокол в браузере", command=lambda: self.open_html_protocol(wav))
             m.add_command(label="Открыть расшифровку (TXT)", command=lambda: self.open_path(tr_mod.output_paths(wav)[0]))
-        if self.summary_path(wav).exists():
+        if has_summary:
             m.add_command(label="Сохранить задачи в CSV…", command=lambda: self.export_tasks(wav))
         if has_text and self.crm_configured():
             m.add_command(label="Отправить в CRM", command=lambda: self.crm_push(wav, manual=True))
         if has_text and self.settings.get("kanban_token"):
             m.add_command(label="Отправить в Канбан", command=lambda: self.kanban_push(wav, manual=True))
-        if wav.exists():
+        if has_audio:
             m.add_command(label="Открыть аудио в другой программе", command=lambda: self.open_path(wav))
         m.add_command(label="Показать в папке", command=lambda: self.show_in_folder(wav))
         m.add_separator()
@@ -763,6 +898,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     # Содержимое вкладок
     # ------------------------------------------------------------------
     def _copy_document(self, widget):
+        if widget is self.tr_text:
+            self._ensure_transcript()
         body = widget.get("1.0", "end-1c").strip()
         if body:
             self.root.clipboard_clear()
@@ -772,29 +909,48 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
     def _write(text, chunks, icons=None):
         text.configure(state="normal", cursor="")
         text.delete("1.0", "end")
-        old = [t for t in text.tag_names() if t.startswith(("seg", "ref")) and t[3:].isdigit()]
+        old = [t for t in text.tag_names() if t.startswith("ref") and t[3:].isdigit()]
         if old:
             text.tag_delete(*old)
+        # Tk принимает несколько пар «текст, теги» за один вызов insert.
+        batch = []
         for chunk, tags in chunks:
             if icons and tags and tags[-1] in icons:
+                if batch:
+                    text.insert("end", *batch)
+                    batch.clear()
                 # Изображение исключается из копируемого текста и перекрашивается без его перезаписи.
                 name = tags[-1]
                 text.image_create("end", image=icons[name], name=name)
                 text.tag_add(tags[0], name)
-            text.insert("end", chunk, tags)
+            batch.extend((chunk, tags))
+        if batch:
+            text.insert("end", *batch)
         text.configure(state="disabled")
         text.yview_moveto(0)
+
+    def _locate_tasks(self, wav, version, tasks, segments):
+        """Для повторного перехода достаточно координат цитат. Сами документы в кэше не нужны."""
+        if not tasks or not segments:
+            return [None] * len(tasks)
+        cached, targets = self._source_cache.get(wav, (None, []))
+        if cached != version:
+            targets = [self._task_target(source, segments) for source in task_sources(tasks, segments)]
+            self._source_cache[wav] = version, targets
+            if len(self._source_cache) > 32:
+                del self._source_cache[next(iter(self._source_cache))]
+        return targets
 
     def _task_target(self, source, segments):
         if source is None:
             return None
         index, span = source
-        start, end, tag = self._segments[index]
+        start, end = self._segments[index]
         at = start
-        if span and tag in self._word_starts:
+        if span and index in self._word_starts:
             # В склеенной реплике поручение бывает заметно позже её начала.
             # Без меток слов лучше захватить контекст, чем отрезать начало.
-            cues = word_cues(segments[index]["text"], start, end, self._word_starts[tag], estimate=False)
+            cues = word_cues(segments[index]["text"], start, end, self._word_starts[index], estimate=False)
             at = next((t for t, a, b in cues if a <= span[0] < b), start)
         return index, span, at
 
@@ -851,16 +1007,18 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             out.append((hint, ("muted",)))
         out.extend(self._task_lines(tasks))
         self._write(self.task_text, out)
-        self.detail_nb.tab(self.tasks_tab, text=f"Задачи  {len(tasks)}" if tasks else "Задачи")
+        title = f"Задачи  {len(tasks)}" if tasks else "Задачи"
+        if self.detail_nb.tab(self.tasks_tab, "text") != title:
+            self.detail_nb.tab(self.tasks_tab, text=title)
 
     @staticmethod
-    def _segment_at(event, prefix="seg"):
+    def _task_at(event):
         for tag in event.widget.tag_names(f"@{event.x},{event.y}"):
-            if tag.startswith(prefix) and tag[len(prefix):].isdigit():
-                return int(tag[len(prefix):])
+            if tag.startswith("ref") and tag[3:].isdigit():
+                return int(tag[3:])
 
     def _open_task_source(self, event):
-        ref = self._segment_at(event, "ref")
+        ref = self._task_at(event)
         if ref is None or event.widget.tag_ranges("sel"):
             return
         index, span, at = self._task_targets[ref]
@@ -869,12 +1027,13 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.player.pause()  # автопрокрутка не должна увести от выбранной задачи
             self._player_update()
         text = self.tr_text
+        self._ensure_transcript()
         self.detail_nb.select(text.master)
         text.focus_set()
         text.tag_remove("sel", "1.0", "end")
         self._last_seg = index
-        start, _, tag = self._segments[index]
-        self._mark_segment(tag, jump=True)
+        start, _ = self._segments[index]
+        self._mark_segment(index, jump=True)
         self._task_jump = index, max(start, at - 0.2)  # небольшой запас до первой согласной
         if span:
             self._show_word(span)
@@ -883,8 +1042,15 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             if text.winfo_ismapped():
                 text.see("now_word.first")
 
+    def _segment_at(self, index):
+        if self._segments:
+            line = int(self.tr_text.index(index).split(".")[0])
+            i = int(self._segment_lines.searchsorted(line, side="right")) - 1
+            if 0 <= i < len(self._segments):
+                return i
+
     def _play_segment(self, event):
-        self._last_seg = self._segment_at(event)
+        self._last_seg = self._segment_at(f"@{event.x},{event.y}")
         if self._last_seg is not None and not self.tr_text.tag_ranges("sel"):
             self.tr_text.focus_set()
             if self._task_jump and self._task_jump[0] == self._last_seg:
@@ -894,7 +1060,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     def _transcript_menu(self, event):
         """Правая кнопка по расшифровке: исправить голос у выделенных реплик."""
-        self._last_seg = self._segment_at(event)
+        self._last_seg = self._segment_at(f"@{event.x},{event.y}")
         menu = tk.Menu(self.tr_text, tearoff=False)
         if self.tr_text.tag_ranges("sel"):
             menu.add_command(label="Копировать", command=lambda: self.tr_text.event_generate("<<Copy>>"))
@@ -907,36 +1073,50 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             menu.grab_release()
             menu.destroy()
 
-    def _render_transcript(self, wav):
-        data = read_json(tr_mod.output_paths(wav)[1]) or {}
-        segs = data.get("segments") or []
-        text = self.tr_text
+    def _prepare_transcript(self, segs, has_audio):
+        """Для итогов и задач нужны времена, а сам текст Tk — только при чтении или поиске."""
+        self._transcript_pending = segs, has_audio
         self._segments = []
         self._word_starts = {}
-        self._last_seg = self._now_tag = self._now_word = self._task_jump = None
+        self._last_seg = self._now_seg = self._now_word = self._task_jump = None
         self._cues = []
-        self.fix_bar.pack_forget()
-        if not segs:
-            self._write(text, [("Расшифровки пока нет.", ("muted",))])
-            return []
-        out = []
         for i, s in enumerate(segs):
-            tag = f"seg{i}"
-            me = s.get("speaker") == tr_mod.SPEAKERS[0]
-            out.append((tr_mod.stamp(s.get("start", 0)) + "\t", ("time", tag)))
-            out.append((s.get("speaker", "") + "\n", ("me" if me else "they", tag)))
-            out.append((s.get("text", "") + "\n", ("speech", tag)))
             start, end = float(s.get("start", 0)), float(s.get("end", 0))
-            self._segments.append((start, end if end > start else start + .5, tag))
+            self._segments.append((start, end if end > start else start + .5))
             if s.get("word_starts"):
-                self._word_starts[tag] = s["word_starts"]
+                self._word_starts[i] = s["word_starts"]
+        if not self.tr_text.winfo_ismapped() and self.tr_text.compare("end-1c", ">", "1.0"):
+            self._write(self.tr_text, [])
+
+    def _ensure_transcript(self):
+        if self._transcript_pending is None:
+            return
+        segs, has_audio = self._transcript_pending
+        self._transcript_pending = None
+        text = self.tr_text
+        if not segs:
+            self.fix_bar.pack_forget()
+            self._write(text, [("Расшифровки пока нет.", ("muted",))])
+            return
+        # Тысячи отдельных тегов замедляют даже поиск обычного текста в Tk.
+        # Номера логических строк не зависят от шрифта, ширины и переноса слов.
+        out, lines = [], [1]
+        for s in segs:
+            speaker, body = s.get("speaker", ""), s.get("text", "")
+            out.append((tr_mod.stamp(s.get("start", 0)) + "\t", ("time",)))
+            out.append((speaker + "\n", ("me" if speaker == tr_mod.SPEAKERS[0] else "they",)))
+            out.append((body + "\n", ("speech",)))
+            lines.append(lines[-1] + 2 + speaker.count("\n") + body.count("\n"))
+        self._segment_lines = np.array(lines)
         # Поиск сразу за уже закончившимися репликами, даже если голоса пересекаются.
-        self._ends = np.maximum.accumulate([end for _, end, _ in self._segments])
+        self._ends = np.maximum.accumulate([end for _, end in self._segments])
         self._write(text, out)
-        if wav.exists():
-            self.fix_bar.pack(side="bottom", fill="x", before=text, pady=(6, 0))
+        if has_audio:
+            if not self.fix_bar.winfo_manager():
+                self.fix_bar.pack(side="bottom", fill="x", before=text, pady=(6, 0))
             text.tag_add("playable", "1.0", "end-1c")
-        return segs
+        else:
+            self.fix_bar.pack_forget()
 
     # ------------------------------------------------------------------
     # Проигрыватель
@@ -948,15 +1128,14 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     def _player_show(self, wav, meta):
         p = self.player
-        available = wav is not None and wav.exists()
-        if p is not None and p.path is not None and (p.path != wav or not available):
+        if p is not None and p.path is not None and p.path != wav:
             self._cancel_clip()
             if self._p_job is not None:
                 self.root.after_cancel(self._p_job)
                 self._p_job = None
             p.stop()
             p.path = None
-        if not available:
+        if wav is None:
             self._p_drag = False
             self.pbar.grid_remove()
             return
@@ -1098,34 +1277,37 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     def _show_playhead(self, _event):
         """При входе во вкладку немедленно показать уже звучащее слово."""
+        self._find_in_transcript()
         p = self.player
         if p is not None and p.path == self.selected and p.playing:
             self._highlight_segment(p.position, reveal=True)
-        elif getattr(self, "_now_tag", None):
+        elif getattr(self, "_now_seg", None) is not None:
             self.tr_text.see("now_word.first" if self._now_word else "now.first")
+        self._highlight_visible()
 
     def _highlight_segment(self, pos, reveal=False):
         self._task_jump = None
         current = None
         if pos is not None and self._segments:
+            self._ensure_transcript()
             first = self._ends.searchsorted(pos, side="right")
             for i in range(first, len(self._segments)):
-                start, end, tag = self._segments[i]
+                start, end = self._segments[i]
                 if start > pos:
-                    if reveal and not current:
-                        self.tr_text.see(tag + ".first")
+                    if reveal and current is None:
+                        self.tr_text.see(f"{self._segment_lines[i]}.0")
                     break
                 if pos < end:
-                    current = start, end, tag
+                    current = i
         if current is None:
             self._mark_segment(None)
             return
-        start, end, tag = current
         text = self.tr_text
-        if tag != self._now_tag or not self._cues:
-            self._mark_segment(tag)
-            body = text.get(self._speech_start, tag + ".last").rstrip()
-            self._cues = word_cues(body, start, end, self._word_starts.get(tag))
+        if current != self._now_seg or not self._cues:
+            self._mark_segment(current)
+            start, end = self._segments[current]
+            body = text.get(self._speech_start, "now.last").rstrip()
+            self._cues = word_cues(body, start, end, self._word_starts.get(current))
         word = next(((a, b) for t, a, b in reversed(self._cues) if t <= pos), None)
         if word != self._now_word:
             self._show_word(word)
@@ -1143,21 +1325,20 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
 
     def _mark_segment(self, now, jump=False):
         text = self.tr_text
-        if not jump and now == getattr(self, "_now_tag", None):
+        if not jump and now == getattr(self, "_now_seg", None):
             return
         self._cues = []
         self._show_word(None)
         text.tag_remove("now", "1.0", "end")
         if now is not None:
-            ranges = text.tag_ranges(now)
-            if ranges:
-                self._speech_start = str(text.tag_nextrange("speech", *ranges)[0])
-                text.tag_add("now", ranges[0], ranges[-1])
-                if jump:
-                    text.yview(ranges[0])
-                elif not text.tag_ranges("sel"):
-                    text.see(ranges[0])
-        self._now_tag = now
+            first, last = f"{self._segment_lines[now]}.0", f"{self._segment_lines[now + 1]}.0"
+            self._speech_start = str(text.tag_nextrange("speech", first, last)[0])
+            text.tag_add("now", first, last)
+            if jump:
+                text.yview(first)
+            elif not text.tag_ranges("sel"):
+                text.see(first)
+        self._now_seg = now
 
     # ------------------------------------------------------------------
     # Действия со встречей
@@ -1171,14 +1352,16 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         wav = self.current()
         if wav is None:
             return
-        path = report_mod.docx_path(wav) if report_mod.docx_available() else report_mod.protocol_paths(wav)[0]
-        if not path.exists() or self._mtime(path) < max(self._mtime(self.summary_path(wav)),
-                                                         self._mtime(tr_mod.output_paths(wav)[1])):
-            path = self.make_protocol(wav)
-        if path is None:
-            messagebox.showinfo("Протокол", "Протокол появится после расшифровки встречи.", parent=self.root)
+        if wav in self._protocol_jobs:
+            self._protocol_jobs[wav]["open"] = True
             return
-        self.open_path(path)
+        path = report_mod.docx_path(wav)
+        if not path.exists() or self._mtime(path) < max(self._mtime(self.summary_path(wav)),
+                                                         self._mtime(tr_mod.output_paths(wav)[1]),
+                                                         self._mtime(wav.with_suffix(".json"))):
+            self.make_protocol(wav, open_after=True)
+        else:
+            self.open_path(path)
 
     def open_html_protocol(self, wav):
         path = report_mod.protocol_paths(wav)[0]
@@ -1219,6 +1402,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 f"Удалить встречу «{self._full_title}» вместе с записью, расшифровкой и итогами?\n\n"
                 f"Файлов: {len(files)}. Восстановить будет нельзя.", icon="warning", parent=self.root):
             return
+        self._protocol_jobs.pop(wav, None)
+        self._source_cache.pop(wav, None)
+        # Пока было открыто подтверждение, мог закончиться фоновый протокол.
+        files = sorted(p for p in wav.parent.glob(wav.stem + ".*") if p.name.split(".")[0] == wav.stem)
         tq = getattr(self, "tq", None)
         if tq is not None and str(wav) == tq.current:
             tq.cancel(wav)
@@ -1404,6 +1591,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 parts.append(f"расшифровка: в очереди {queued}")
         if self.voice_busy():
             parts.append("определяю голоса")
+        if self._protocol_jobs:
+            parts.append("готовлю протокол")
         jobs = len(self.summary_jobs)
         if self.analysis_running:
             parts.append("итоги" + (f" (ещё {jobs})" if jobs else ""))
@@ -1420,6 +1609,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         target = self.analysis_source
         if tq is not None and tq.current:
             target = tq.current
+        if target is None and self._protocol_jobs:
+            target = next(iter(self._protocol_jobs))
         if target is not None and self.records_tree.exists(str(target)):
             self.selected = Path(target)
             self.records_tree.select(str(target))
@@ -1455,12 +1646,16 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                     self.work.pack(side="left", padx=(8, 0))
             elif self.work.winfo_manager():
                 self.work.pack_forget()
-            self.rec_btn.config(text="■  Остановить" if self.recorder is not None else "●  Записать")
+            label = "■  Остановить" if self.recorder is not None else "●  Записать"
+            if self.rec_btn.cget("text") != label:
+                self.rec_btn.config(text=label)
             self._fit_status()
             if self.recorder is not None:
-                self._mic_on.set(not self.recorder.mic_muted)
-                self._sys_on.set(not self.recorder.system_muted)
-                self._rec_private.set(self.recorder.confidential)
+                for var, value in ((self._mic_on, not self.recorder.mic_muted),
+                                   (self._sys_on, not self.recorder.system_muted),
+                                   (self._rec_private, self.recorder.confidential)):
+                    if var.get() != value:
+                        var.set(value)
                 if not self._sources.winfo_manager():
                     self._sources.pack(anchor="w")
             elif self._sources.winfo_manager():
@@ -1472,9 +1667,13 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             if levels:
                 sub = levels + ("   ·   " + sub if sub else "")
             if sub:
-                self.substatus.config(text=sub)
-                self.substatus.pack(fill="x", side="bottom", pady=(3 if self.recorder is not None else 0, 0))
-            else:
+                if self.substatus.cget("text") != sub:
+                    self.substatus.config(text=sub)
+                pad = 3 if self.recorder is not None else 0
+                if not self.substatus.winfo_manager() or self._substatus_pad != pad:
+                    self._substatus_pad = pad
+                    self.substatus.pack(fill="x", side="bottom", pady=(pad, 0))
+            elif self.substatus.winfo_manager():
                 self.substatus.pack_forget()
             if sub or self.recorder is not None:
                 if not self._activity.winfo_manager():
@@ -1503,7 +1702,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 parts.append(f"{control.cget('text')}: подключаю…")
             elif control.instate(["selected"]):
                 level = max(0, min(5, round(info.get("level", 0.0) * 5)))
-            control.configure(image=self._level_images[level])
+            image = self._level_images[level]
+            if getattr(control, "_level_image", None) is not image:
+                control.configure(image=image)
+                control._level_image = image
         return "   ".join(parts)
 
     # ------------------------------------------------------------------
@@ -1642,6 +1844,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 "Пока видно «Дописываю…», оставьте курсор на месте. Для обработки ИИ снимите галочку выше. "
                 "Если ввод прервался, выберите "
                 "«Скопировать последнюю диктовку» в меню значка у часов.")
+        d_warm = tk.BooleanVar(value=bool(s.get("dictation_prewarm")))
+        ttk.Checkbutton(p, text="Держать модель в памяти для быстрого старта диктовки",
+                        variable=d_warm).pack(anchor="w", padx=(28, 0))
+        hint(p, "Без этой галочки модель загружается, когда вы начинаете говорить, и освобождает память "
+                "через 10 минут простоя. Первые слова могут появиться на несколько секунд позже.")
 
         # Оформление меняется сразу, но в настройки попадает только при сохранении.
         saved_theme = s.get("theme") if s.get("theme") in theme.ORDER else "system"
@@ -1941,8 +2148,9 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                     return
             dict_changed = (bool(d_on.get()), d_key.get().strip()) != (
                 bool(s.get("dictation_enabled", True)), s.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY)
+            warm_changed = bool(d_warm.get()) != bool(s.get("dictation_prewarm"))
             s.update(dictation_enabled=bool(d_on.get()), dictation_hotkey=d_key.get().strip(),
-                     dictation_auto_phrases=bool(d_auto.get()),
+                     dictation_auto_phrases=bool(d_auto.get()), dictation_prewarm=bool(d_warm.get()),
                      dictation_mode=next((k for k, v in dictation.MODES.items() if v == d_mode.get()),
                                          dictation.DEFAULT_MODE))
             s.update(theme=appearance.mode.get(), reading_size=appearance.text_size.get(),
@@ -1969,8 +2177,11 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self.refresh_records()
             if dict_changed:
                 self.setup_dictation()
-            elif d_on.get() and old[:3] != (model.get(), lang.get(), engines[engine.get()]):
-                self._warm_dictation_engine()
+            if d_on.get() and (warm_changed or old[:3] != (model.get(), lang.get(), engines[engine.get()])):
+                if not d_warm.get():
+                    self._release_dictation_engine()
+                elif not dict_changed:
+                    self._warm_dictation_engine()
             if hasattr(self, "_apply_quiet_mode"):
                 self._apply_quiet_mode()      # галочка могла включиться/выключиться прямо во время встречи
             tq = getattr(self, "tq", None)

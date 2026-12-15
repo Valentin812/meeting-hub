@@ -155,7 +155,52 @@ def fill_window(body):
     root.bind("<Configure>", resize, add="+")
 
 
-def auto_scroll(widget, style="Vertical.TScrollbar"):
+def sash_preview(body, clamp):
+    """При движении мыши ведём линию. Один раз перевёрстываем список и текст при отпускании."""
+    guide = offset = None
+
+    def press(event):
+        nonlocal offset
+        cancel()
+        if str(body.identify(event.x, event.y)) == "0":
+            offset = event.x - body.sashpos(0)
+            return "break"                # не начинаем второе перетаскивание в самом ttk
+
+    def drag(event):
+        nonlocal guide
+        if offset is not None:
+            # Полупрозрачную линию Windows перемещает сама, не запрашивая у
+            # всех виджетов под ней перерисовку на каждом шаге.
+            if guide is None:
+                guide = tk.Toplevel(body, bg=ttk.Style(body).lookup("TScale", "lightcolor"), cursor="sb_h_double_arrow")
+                guide.overrideredirect(True)
+                guide.transient(body.winfo_toplevel())
+                guide.attributes("-alpha", .8)
+            x = body.winfo_rootx() + clamp(event.x - offset)
+            guide.geometry(f"3x{body.winfo_height()}+{x}+{body.winfo_rooty()}")
+            return "break"                # не вызываем штатный Drag ttk на каждый пиксель
+
+    def cancel(_event=None):
+        nonlocal offset, guide
+        if guide is not None:
+            guide.destroy()
+        offset = guide = None
+
+    def release(event):
+        if guide is not None and len(body.panes()) == 2:
+            body.sashpos(0, clamp(event.x - offset))
+        cancel()
+
+    body.bind("<ButtonPress-1>", press)
+    body.bind("<B1-Motion>", drag)
+    body.bind("<ButtonRelease-1>", release)
+    body.bind("<Unmap>", cancel)
+    root = body.winfo_toplevel()
+    root.bind("<Escape>", cancel, add="+")
+    root.bind("<FocusOut>", lambda e: cancel() if e.widget is root else None, add="+")
+
+
+def auto_scroll(widget, style="Vertical.TScrollbar", on_scroll=None):
     """Показывать полосу прокрутки у виджета с pack только при переполнении."""
     bar = ttk.Scrollbar(widget.master, style=style, command=widget.yview)
 
@@ -167,16 +212,18 @@ def auto_scroll(widget, style="Vertical.TScrollbar"):
             if not bar.winfo_manager():
                 bar.pack(side="right", fill="y", before=widget)
             bar.set(first, last)
+        if on_scroll:
+            on_scroll()
 
     widget.configure(yscrollcommand=update)
 
 
-def document(parent, pal):
+def document(parent, pal, on_scroll=None):
     """Общая область чтения для документов и истории переписки."""
     text = tk.Text(parent, width=1, height=1, state="disabled")
     theme.text_style(text, pal, paper=True)
     text.pack(side="left", fill="both", expand=True)
-    auto_scroll(text, "Paper.Vertical.TScrollbar")
+    auto_scroll(text, "Paper.Vertical.TScrollbar", on_scroll)
     return text
 
 
@@ -299,7 +346,7 @@ class Pill(tk.Canvas):
         self._last = None
 
     def set(self, text, bg, fg, outer=None, dot=False):
-        if outer:
+        if outer and outer != self["bg"]:
             self.configure(bg=outer)
         key = (text, bg, fg, self["bg"], dot)
         if key == self._last:
@@ -358,11 +405,12 @@ class MeetingList(ttk.Frame):
         self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=pal.get("sidebar", pal["bg"]),
                                 width=round(282 * self.scale), takefocus=True)
         self.canvas.pack(side="left", fill="both", expand=True)
-        auto_scroll(self.canvas, "Side.Vertical.TScrollbar")
-        self.inner = tk.Frame(self.canvas, bg=pal.get("sidebar", pal["bg"]))
-        self.win = self.canvas.create_window(0, 0, anchor="nw", window=self.inner)
-        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+        auto_scroll(self.canvas, "Side.Vertical.TScrollbar", self._draw_visible)
+        self.canvas.bind("<Configure>", self._draw_visible)
+        self.canvas.bind("<Motion>", lambda e: self._hover(self._at(e.y)))
+        self.canvas.bind("<Leave>", lambda _e: self._hover(None))
+        self.canvas.bind("<Button-1>", self._click)
+        self.canvas.bind("<Double-Button-1>", self._double_click)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<Down>", lambda _e: self.move(1))
         self.canvas.bind("<Up>", lambda _e: self.move(-1))
@@ -375,6 +423,9 @@ class MeetingList(ttk.Frame):
         self.selected = None
         self.hover = None
         self._structure = None
+        self._height = round(68 * self.scale)
+        self._width = 0
+        self._visible = set()
 
     @staticmethod
     def _title_spec():
@@ -386,6 +437,22 @@ class MeetingList(ttk.Frame):
     def _on_wheel(self, e):
         if self.canvas.yview() != (0.0, 1.0):
             self.canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+    def _at(self, y):
+        y = self.canvas.canvasy(y)
+        for iid in self._visible:
+            if 0 <= y - self.cards[iid]["top"] < self._height:
+                return iid
+
+    def _click(self, event):
+        self.select(self._at(event.y), notify=True)
+
+    def _double_click(self, event):
+        iid = self._at(event.y)
+        if iid is not None and iid == self.selected:
+            self.on_open(iid)
+        else:
+            self.select(iid, notify=True)
 
     def move(self, step):
         if self.order:
@@ -405,112 +472,131 @@ class MeetingList(ttk.Frame):
         for f in (self.small_font, self.day_font):
             f.configure(family=theme.FONT)
         self.title_font.configure(**{"weight": "normal", **self._title_spec()})
-        side = pal.get("sidebar", pal["bg"])
-        self.canvas.configure(bg=side)
-        self.inner.configure(bg=side)
-        for child in self.inner.winfo_children():
-            if isinstance(child, tk.Frame):
-                self._day_colors(child)
-        for iid in self.cards:
-            self._paint(iid)
+        self.canvas.configure(bg=pal.get("sidebar", pal["bg"]))
+        self._layout()
 
-    def _day_colors(self, row):
-        side = self.pal.get("sidebar", self.pal["bg"])
-        nav = theme.sidebar_colors(self.pal)
-        row.configure(bg=side)
-        row.label.configure(bg=side, fg=nav["muted"])
-        row.line.configure(bg=nav["border"])
-
-    def _make_day(self, day):
-        row = tk.Frame(self.inner)
-        row.pack(fill="x", padx=12, pady=(18 if self.order else 6, 6))
-        row.label = tk.Label(row, text=day.upper(), font=self.day_font)
-        row.label.pack(side="left")
-        row.line = tk.Frame(row, height=1)
-        row.line.pack(side="left", fill="x", expand=True, padx=(12, 0))
-        self._day_colors(row)
-        for widget in (row, row.label, row.line):
-            widget.bind("<MouseWheel>", self._on_wheel)
+    def _layout(self):
+        # Один холст без отдельного окна Windows на каждую встречу и дату.
+        # Считаем координаты всего списка, рисуем только видимую часть.
+        y, day = 0, None
+        heading = self.day_font.metrics("linespace") + 6
+        for i, iid in enumerate(self.order):
+            card = self.cards[iid]
+            card["tag"] = f"card{i}"
+            card["heading"] = None
+            if day != card["row"]["day"]:
+                day = card["row"]["day"]
+                y += 18 if i else 6
+                card["heading"] = y + heading // 2
+                y += heading + 6
+            card["top"] = y + 1
+            y += self._height + 2
+        self._total = max(1, y)
+        self.canvas.configure(scrollregion=(0, 0, 0, self._total))
+        self._width = 0
+        self._draw_visible()
 
     def set_rows(self, rows):
         structure = [(r["day"], r["iid"]) for r in rows]
         if structure != self._structure:
-            for child in self.inner.winfo_children():
-                child.destroy()
-            self.cards, self.order = {}, []
             self.hover = None
-            if not rows:
-                self.inner.configure(height=1)
-            day = None
-            for r in rows:
-                if r["day"] != day:
-                    day = r["day"]
-                    self._make_day(day)
-                self._make_card(r["iid"])
+            self.canvas.configure(cursor="")
+            self.cards = {r["iid"]: {"row": r} for r in rows}
+            self.order = list(self.cards)
             self._structure = structure
-            self.selected = None       # после перестройки новый виджет нужно прокрутить в поле зрения
+            self.selected = None
+            self._layout()
+            return
         for r in rows:
             card = self.cards[r["iid"]]
             if card["row"] != r:
                 card["row"] = r
                 self._paint(r["iid"])
 
-    def _make_card(self, iid):
-        card = tk.Canvas(self.inner, height=round(68 * self.scale), width=1, highlightthickness=0,
-                         bd=0, cursor="hand2", bg=self.pal.get("sidebar", self.pal["bg"]))
-        card.pack(fill="x", pady=1)
-        self.cards[iid] = {"card": card, "row": None}
-        self.order.append(iid)
-        card.bind("<Button-1>", lambda _e: self.select(iid, notify=True))
-        card.bind("<Double-Button-1>", lambda _e: self.on_open(iid))
-        card.bind("<Enter>", lambda _e: self._hover(iid))
-        card.bind("<Leave>", lambda _e: self._hover(None))
-        card.bind("<MouseWheel>", self._on_wheel)
-        card.bind("<Configure>", lambda _e: self._paint(iid))
+    def set_progress(self, iid, chip):
+        if iid in self.cards:
+            row = self.cards[iid]["row"]
+            if row["chip"] != chip or row["key"] != "busy":
+                row.update(key="busy", chip=chip)
+                self._paint(iid)
+
+    def _draw_visible(self, _event=None):
+        cv = self.canvas
+        width = cv.winfo_width()
+        if width <= 1:
+            return
+        if width != self._width:
+            self._width = width
+            self._visible.clear()
+            cv.delete("all")
+        # Запас в одну строку: вверху и внизу могут быть видны только даты.
+        top = cv.canvasy(0)
+        bottom = top + cv.winfo_height() + self._height
+        visible = set()
+        for iid in self.order:
+            y = self.cards[iid]["top"]
+            if y > bottom:
+                break
+            if y + self._height >= top:
+                visible.add(iid)
+        for iid in self._visible - visible:
+            cv.delete(self.cards[iid]["tag"])
+        added = visible - self._visible
+        self._visible = visible
+        for iid in added:
+            self._paint(iid)
+        if self.hover is not None:
+            self._hover(self._at(cv.winfo_pointery() - cv.winfo_rooty()))
 
     def _hover(self, iid):
+        if iid == self.hover:
+            return
         old, self.hover = self.hover, iid
+        self.canvas.configure(cursor="hand2" if iid else "")
         if old in self.cards:
             self._paint(old)
         if iid in self.cards:
             self._paint(iid)
 
     def _paint(self, iid):
-        card = self.cards[iid]
-        cv, row = card["card"], card["row"]
-        w, h = cv.winfo_width(), cv.winfo_height()
-        if w <= 1 or row is None:
+        if iid not in self._visible:
             return
+        card = self.cards[iid]
+        cv, row, tag = self.canvas, card["row"], card["tag"]
+        w, h, top = self._width, self._height, card["top"]
         pal = theme.sidebar_colors(self.pal)
-        side = self.pal.get("sidebar", self.pal["bg"])
         sel = iid == self.selected
         pad = round(14 * self.scale)
         r = round(11 * self.scale) if pal["relief"] == "flat" else 0
-        cv.delete("all")
-        cv.configure(bg=side)
+        cv.delete(tag)
+        if card["heading"] is not None:
+            day, y = row["day"].upper(), card["heading"]
+            cv.create_text(15, y, anchor="w", font=self.day_font, fill=pal["muted"], text=day, tags=tag)
+            cv.create_line(30 + self.day_font.measure(day), y, w - 12, y, fill=pal["border"], tags=tag)
         if sel or iid == self.hover:
             bg = pal["select"] if sel else pal["hover"]
-            _round_rect(cv, 0, 0, w, h, r, fill=bg, outline="")
+            _round_rect(cv, 0, top, w, top + h, r, fill=bg, outline="", tags=tag)
         if sel and pal["select"] != pal["accent"]:
-            cv.create_line(3, pad, 3, h - pad, fill=pal["accent"], width=round(3 * self.scale), capstyle="round")
-        cv.create_text(pad, h * .31, anchor="w", font=self.title_font, fill=pal["select_fg"] if sel else pal["text"],
-                       text=fit_line(row["title"], self.title_font, w - 2 * pad))
+            cv.create_line(3, top + pad, 3, top + h - pad, fill=pal["accent"], width=round(3 * self.scale),
+                           capstyle="round", tags=tag)
+        cv.create_text(pad, top + h * .31, anchor="w", font=self.title_font, fill=pal["select_fg"] if sel else pal["text"],
+                       text=fit_line(row["title"], self.title_font, w - 2 * pad), tags=tag)
         bg, fg = pal["pill"][CHIP.get(row["key"], "off")]
         chip = row["chip"]
         end = w - pad
         start = end - self.small_font.measure(chip) - pad
-        y, dy = round(h * .7), round(10 * self.scale)
+        y, dy = top + round(h * .7), round(10 * self.scale)
         if pal["relief"] == "flat":
             if sel and pal["select"] == pal["accent"]:
                 fg = pal["select_fg"]
             radius = round(3 * self.scale)
-            cv.create_oval(start, y - radius, start + 2 * radius, y + radius, fill=fg, outline="")
-            cv.create_text(end, y, anchor="e", font=self.small_font, fill=fg, text=chip)
+            cv.create_oval(start, y - radius, start + 2 * radius, y + radius, fill=fg, outline="", tags=tag)
+            cv.create_text(end, y, anchor="e", font=self.small_font, fill=fg, text=chip, tags=tag)
         else:
-            cv.create_rectangle(start, y - dy, end, y + dy, fill=bg, outline="")
-            cv.create_text((start + end) / 2, y, font=self.small_font, fill=fg, text=chip)
+            cv.create_rectangle(start, y - dy, end, y + dy, fill=bg, outline="", tags=tag)
+            cv.create_text((start + end) / 2, y, font=self.small_font, fill=fg, text=chip, tags=tag)
         cv.create_text(pad, y, anchor="w", font=self.small_font, fill=pal["select_fg"] if sel else pal["muted"],
-                       text=fit_line(row["info"], self.small_font, start - 2 * pad))
+                       text=fit_line(row["info"], self.small_font, start - 2 * pad), tags=tag)
 
     def select(self, iid, notify=False):
         if iid not in self.cards:
@@ -529,16 +615,10 @@ class MeetingList(ttk.Frame):
             self.on_select(iid)
 
     def see(self, iid):
-        try:
-            self.update_idletasks()
-            card = self.cards[iid]["card"]
-            total = max(1, self.inner.winfo_height())
-            top, h = card.winfo_y(), card.winfo_height()
-            view0, view1 = self.canvas.yview()
-            if top / total < view0 or (top + h) / total > view1:
-                self.canvas.yview_moveto(max(0.0, (top - 40) / total))
-        except (tk.TclError, KeyError):
-            pass
+        top = self.cards[iid]["top"]
+        view = self.canvas.canvasy(0)
+        if top < view or top + self._height > view + self.canvas.winfo_height():
+            self.canvas.yview_moveto(max(0.0, (top - 40) / self._total))
 
 
 def level_images(root, pal):
@@ -584,6 +664,11 @@ def meeting_images(root, pal):
             for i, height in enumerate((9, 20, 28, 16, 8)):
                 x = 6 + 13 * i
                 line(x, 32 - height, x, 32 + height)
+        elif symbol == "mic":
+            draw.rounded_rectangle((20, 2, 44, 39), radius=12, fill=color)
+            draw.arc((10, 4, 54, 49), 0, 180, fill=color, width=6)
+            line(32, 46, 32, 60)
+            line(18, 60, 46, 60)
         elif symbol == "people":
             draw.ellipse((9, 6, 34, 31), outline=color, width=6)
             draw.arc((0, 37, 43, 74), 180, 360, fill=color, width=6)
@@ -655,6 +740,7 @@ def meeting_images(root, pal):
     sections["info"] = icon("info", pal["muted"], size=14)
     tools = {"book": icon("book", pal["muted"]), "edit": icon("edit", pal["muted"], gap=0, size=15),
              "settings": icon("settings", pal["muted"], gap=0, size=20), "export": icon("export", pal["me"]),
+             "mic": icon("mic", pal["text"], gap=3, size=13),
              "calendar": icon("calendar", pal["muted"], gap=7, size=15),
              "search": icon("search", nav["muted"], gap=0), "chat": icon("chat", nav["text"], gap=9)}
     return tabs, sections, tools

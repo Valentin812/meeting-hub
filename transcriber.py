@@ -12,6 +12,7 @@
 Движок подключается через интерфейс Engine.transcribe(samples, language, should_stop) —
 так подключаются и другие движки (GigaAM).
 """
+import importlib.util
 import json
 import os
 import queue
@@ -23,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 RATE = 16000
+BLOCK_SAMPLES = 30 * RATE
 SPEAKERS = ("Вы", "Собеседники")
 MODELS = {
     "tiny": "самая быстрая, низкое качество (~75 МБ)",
@@ -47,32 +49,113 @@ class Cancelled(Exception):
 # ---------------------------------------------------------------------------
 # Звук
 # ---------------------------------------------------------------------------
+class WavChannel:
+    """Одна дорожка WAV как срезы float32, 16 кГц. Для моно обе роли читают единственный канал."""
+
+    def __init__(self, path, channel, should_stop=None):
+        self.path, self.should_stop = str(path), should_stop
+        with wave.open(self.path, "rb") as w:
+            if w.getsampwidth() != 2:
+                raise TranscriptionError(f"поддерживается только 16-битный WAV, а здесь {w.getsampwidth() * 8} бит")
+            self.channels, self.frames, self.rate = w.getnchannels(), w.getnframes(), w.getframerate()
+        self.channel = min(channel, self.channels - 1)
+        self.size = round(self.frames * RATE / self.rate)
+        self.offset, self.block = 0, np.empty(0, dtype=np.float32)
+        self.power = 0.0
+        self.rms_frame, self.rms = 0, None
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, section):
+        start, stop, step = section.indices(self.size)
+        if step != 1:
+            raise ValueError("Ожидается непрерывный фрагмент звука")
+        if stop <= start:
+            return np.empty(0, dtype=np.float32)
+        if start < self.offset or stop > self.offset + len(self.block):
+            # Соседние реплики читаем из одного блока. Во время распознавания
+            # файл закрыт — пауза или отмена не блокируют удаление в Windows.
+            end = min(self.size, max(stop, start + BLOCK_SAMPLES))
+            self.block, = self._read(start, end, [self.channel])
+            self.offset = start
+        return self.block[start - self.offset:stop - self.offset]
+
+    def _read(self, start, stop, channels):
+        if self.should_stop:
+            self.should_stop()
+        left, right = start, stop
+        if self.rate != RATE:
+            # Единая сетка для всего файла, без сдвига на стыках блоков.
+            pos = np.arange(start, stop, dtype=np.float64) * ((self.frames - 1) / max(1, self.size - 1))
+            if stop == self.size and self.size > 1:
+                pos[-1] = self.frames - 1
+            left, right = int(pos[0]), min(self.frames, int(pos[-1]) + 2)
+        with wave.open(self.path, "rb") as w:
+            w.setpos(left)
+            data = np.frombuffer(w.readframes(right - left), dtype="<i2")
+        if len(data) != (right - left) * self.channels:
+            raise TranscriptionError("Не удалось прочитать WAV целиком")
+        data = data.reshape(-1, self.channels)
+        for channel in channels:
+            samples = data[:, channel].astype(np.float32)
+            samples *= 1 / 32768
+            if self.rate != RATE:
+                samples = np.interp(pos, np.arange(left, right), samples).astype(np.float32)
+            yield samples
+
+    def as_array(self):
+        """Для движков, которым нужна дорожка целиком, собираем только её, без копии стерео."""
+        if self.size <= BLOCK_SAMPLES:
+            return self[:]
+        result = np.empty(self.size, dtype=np.float32)
+        for i in range(0, self.size, BLOCK_SAMPLES):
+            result[i:i + BLOCK_SAMPLES] = self[i:i + BLOCK_SAMPLES]
+        return result
+
+    @classmethod
+    def scan(cls, path, should_stop, frame):
+        """За один проход по WAV проверяем тишину обеих дорожек и находим уровни для нарезки по паузам."""
+        mic = cls(path, 0, should_stop)
+        tracks = [mic]
+        if mic.channels > 1:
+            tracks.append(cls(path, 1, should_stop))
+        step = BLOCK_SAMPLES
+        if frame:
+            step = max(1, step // frame) * frame
+            for track in tracks:
+                track.rms_frame = frame
+                track.rms = np.empty(len(track) // frame, dtype=np.float32)
+        for i in range(0, len(mic), step):
+            blocks = mic._read(i, min(i + step, len(mic)), range(len(tracks)))
+            for track, block in zip(tracks, blocks):
+                track.offset, track.block = i, block
+                track.power += _energy(block)
+                if frame:
+                    track.rms[i // frame:(i + len(block)) // frame] = frame_rms(block, frame)
+        for track in tracks:
+            track.power /= max(1, len(track))
+        return tracks
+
+
 def read_channels(path):
     """Прочитать запись Meeting Hub: (вы, собеседники) как float32 16 кГц."""
-    with wave.open(str(path), "rb") as w:
-        rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
-        if width != 2:
-            raise TranscriptionError(f"поддерживается только 16-битный WAV, а здесь {width * 8} бит")
-        data = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
-    if channels == 1:
-        chans = [data, np.zeros(0, dtype=np.float32)]
-    else:
-        data = data.reshape(-1, channels)
-        chans = [data[:, 0].copy(), data[:, 1].copy()]
-    if rate != RATE:
-        chans = [_resample(c, rate, RATE) for c in chans]
-    return chans[0], chans[1]
+    mic = WavChannel(path, 0)
+    return mic.as_array(), WavChannel(path, 1).as_array() if mic.channels > 1 else np.empty(0, dtype=np.float32)
 
 
-def _resample(x, src, dst):
-    if not len(x):
-        return x
-    n = int(round(len(x) * dst / src))
-    return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+def frame_rms(block, frame):
+    n = len(block) // frame
+    return np.sqrt((block[:n * frame].reshape(n, frame) ** 2).mean(axis=1))
+
+
+def _energy(block):
+    # Суммируем в float64 без копии всего звука в двойной точности.
+    return float(np.einsum("i,i->", block, block, dtype=np.float64))
 
 
 def is_silent(samples):
-    return not len(samples) or float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) < SILENCE_RMS
+    return not len(samples) or _energy(samples) / len(samples) < SILENCE_RMS ** 2
 
 
 # ---------------------------------------------------------------------------
@@ -137,11 +220,14 @@ class LocalWhisper:
 
     @staticmethod
     def available():
+        # Эту проверку вызывает и интерфейс, даже когда очередь пуста. Загружать
+        # CTranslate2 и остальные зависимости нужно только в рабочем потоке.
         try:
-            import faster_whisper  # noqa: F401
-            return True, ""
-        except Exception as e:
+            if importlib.util.find_spec("faster_whisper") is not None:
+                return True, ""
+        except (ImportError, ValueError) as e:
             return False, f"модуль расшифровки не установлен ({type(e).__name__}: {e})"
+        return False, "модуль расшифровки не установлен (faster_whisper)"
 
     def model_present(self):
         return any(self.model_dir.glob(f"models--Systran--faster-whisper-{self.size}/snapshots/*/model.bin"))
@@ -157,10 +243,10 @@ class LocalWhisper:
     def load(self):
         if self.model is not None:
             return
-        ok, why = self.available()
-        if not ok:
-            raise TranscriptionError(why)
-        from faster_whisper import WhisperModel
+        try:
+            from faster_whisper import WhisperModel
+        except Exception as e:
+            raise TranscriptionError(f"не удалось загрузить модуль расшифровки ({type(e).__name__}: {e})") from e
         self.model_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.model = WhisperModel(self.size, device="cpu", compute_type="int8",
@@ -199,17 +285,17 @@ class LocalWhisper:
 def transcribe_file(wav, engine, language="ru", should_stop=None, progress=None, title=""):
     """Расшифровать запись, записать .txt и .transcript.json. Вернуть путь к .txt."""
     wav = Path(wav)
-    mine, theirs = read_channels(wav)
-    if not np.any(mine) and not np.any(theirs):
+    frame = getattr(engine, "wav_frame", 0)
+    tracks = WavChannel.scan(wav, should_stop, frame)
+    if not any(track.power for track in tracks):
         raise TranscriptionError("В записи нет звука. Проверьте доступ к микрофону и звуку компьютера.")
-    duration = max(len(mine), len(theirs)) / RATE
-    parts = []
-    total = (0 if is_silent(mine) else len(mine)) + (0 if is_silent(theirs) else len(theirs))
+    duration = len(tracks[0]) / RATE
+    parts = [[], []]
+    total = sum(len(track) for track in tracks if track.power >= SILENCE_RMS ** 2)
     done = 0
     started = time.time()
-    for samples in (mine, theirs):
-        if is_silent(samples):
-            parts.append([])
+    for channel, samples in enumerate(tracks):
+        if samples.power < SILENCE_RMS ** 2:
             continue
 
         def check(pos=None, base=done, n=len(samples)):
@@ -217,12 +303,12 @@ def transcribe_file(wav, engine, language="ru", should_stop=None, progress=None,
                 should_stop()
             if progress is not None and total and pos is not None:
                 progress(min(0.99, (base + min(n, pos * RATE)) / total))
-        parts.append(engine.transcribe(samples, language, check))
+        parts[channel] = engine.transcribe(samples if frame else samples.as_array(), language, check)
         done += len(samples)
         if progress is not None and total:
             progress(min(0.99, done / total))
     segments = merge(parts[0], parts[1])
-    if len(theirs) == 0:
+    if len(tracks) == 1:
         # Одна дорожка (загруженный файл): кто говорит, неизвестно — не выдаём всё за «Вы».
         import importer
         if importer.is_imported(wav):
@@ -252,6 +338,8 @@ class TranscriptionQueue:
     status: {путь: {'state': queued|downloading|loading|running|paused|done|error|cancelled,
                     'progress': 0..1, 'error': str, 'downloaded_mb': float}}
     """
+
+    IDLE_SECONDS = 5 * 60
 
     def __init__(self, engine_factory, language="ru", on_done=None, log=None):
         self.engine_factory = engine_factory
@@ -335,7 +423,13 @@ class TranscriptionQueue:
     def _run(self):
         _lower_priority()
         while not self.stop_event.is_set():
-            key = self.items.get()
+            try:
+                # Для серии записей модель загружается один раз. После простоя
+                # освобождаем её в том же рабочем потоке и ждём без таймера.
+                key = self.items.get(timeout=self.IDLE_SECONDS if self.engine is not None else None)
+            except queue.Empty:
+                self.engine = None
+                continue
             if key is None or self.stop_event.is_set():
                 break
             st = self.status.get(key)

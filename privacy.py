@@ -163,6 +163,8 @@ class CloudLog:
     def __init__(self, path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._services_version = None
+        self._services = {}
 
     def add(self, service, meeting, what, chars=0, masked=0, ok=True, error=""):
         entry = {"time": datetime.now().isoformat(timespec="seconds"), "service": service, "meeting": meeting or "",
@@ -191,8 +193,24 @@ class CloudLog:
 
     def services_for(self, meeting):
         """Куда уходила эта встреча (успешно): ['GigaChat', 'Канбан']."""
-        seen = []
-        for e in self.read(2000):
-            if e.get("meeting") == meeting and e.get("ok") and e.get("service") not in seen:
-                seen.append(e["service"])
-        return seen
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._services_version = None
+            return []
+        version = st.st_mtime_ns, st.st_size
+        if self._services_version != version:
+            # Карточкам нужны только названия сервисов. Журнал читаем один раз
+            # после изменения, а не при каждом переходе стрелками по списку.
+            services = {}
+            for entry in self.read(2000):
+                if not isinstance(entry, dict) or not entry.get("ok"):
+                    continue
+                stem, service = entry.get("meeting"), entry.get("service")
+                if isinstance(stem, str) and isinstance(service, str):
+                    seen = services.setdefault(stem, [])
+                    if service not in seen:
+                        seen.append(service)
+            self._services = services
+            self._services_version = version
+        return list(self._services.get(meeting, ()))

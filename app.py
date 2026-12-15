@@ -54,7 +54,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.21"
+APP_VERSION = "7.45.22"
 
 import support
 from support import app_dir, data_dir
@@ -389,6 +389,8 @@ class App(MainWindow):
         self._dictation_sessions = {}
         self._dictation_pending = []
         self._dictation_busy = False
+        self._dictation_engine = None
+        self._dictation_idle_job = None
         self._last_dictation = ""
         self.tray = None                 # значок в трее создаётся в конце __init__
         self.update_found = None
@@ -396,6 +398,8 @@ class App(MainWindow):
         self.wizard = None
 
         self.summary_jobs = []           # [(запись, автоматически)] — итоги по очереди
+        self._protocol_jobs = {}         # WAV → последняя версия протокола и запрос на открытие
+        self._protocol_busy = False
         self.app_version = APP_VERSION
         self.default_llm = DEFAULT_MODEL
         st = self.settings
@@ -404,10 +408,16 @@ class App(MainWindow):
         self.record_meetings = tk.BooleanVar(value=bool(st.get("record_meetings", True)))
         self.auto_transcribe = tk.BooleanVar(value=bool(st.get("auto_transcribe", True)))
         self.auto_summary = tk.BooleanVar(value=bool(st.get("auto_summary", True)))
+        # Пока Tk создаёт тему и виджеты, можно прочитать список с диска.
+        self._record_meta = {}
+        self._search_job = self._search_stop = None
+        self._open_pending = False
+        self._load_records("")
         self.pal = theme.apply(root, st.get("theme", "system"), st.get("reading_size"))
         root.title("Meeting Hub")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build_main_ui()
+        self.drain_ui_calls()
         self.refresh_status()
         if self.store.notices:
             self.last_event_text = " ".join(self.store.notices)
@@ -480,9 +490,8 @@ class App(MainWindow):
             tq = getattr(self, "tq", None)
             if tq is not None:
                 tq.set_paused(self._pause_transcription())
-                if (tq.busy() or self.analysis_running) and time.time() - getattr(self, "_tr_refresh", 0) > 2:
-                    self._tr_refresh = time.time()
-                    self.refresh_records()
+                if tq.busy():
+                    self._refresh_progress()
             self.refresh_status()
             self.refresh_prompt()
             self.sync_system_theme()
@@ -684,6 +693,7 @@ class App(MainWindow):
             self.hotkey = None
         if not dictation.supported() or not self.settings.get("dictation_enabled", True):
             self._finish_dictation()
+            self._release_dictation_engine()
             self.dictation_status = "выключен"
             return
         combo = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
@@ -693,7 +703,8 @@ class App(MainWindow):
             self.dictation_status = f"работает: {combo}"
             self._hotkey_tries = 0
             self._journal_note("Голосовой ввод включён", combo, "auto")
-            self._warm_dictation_engine()       # модель заранее в памяти — первая фраза не ждёт загрузку
+            if self.settings.get("dictation_prewarm"):
+                self._warm_dictation_engine()
         except Exception as e:
             self.hotkey = None
             self.dictation_status = f"не работает: {e}"
@@ -712,14 +723,32 @@ class App(MainWindow):
             lock = self._dictation_lock = threading.Lock()
         return lock
 
+    def _cancel_dictation_timeout(self):
+        if self._dictation_idle_job is not None:
+            self.root.after_cancel(self._dictation_idle_job)
+            self._dictation_idle_job = None
+
+    def _release_model(self, attribute):
+        if getattr(self, attribute, None) is not None:
+            # Уничтожение модели тоже занимает время. Последнюю ссылку снимаем вне Tk.
+            models = [getattr(self, attribute)]
+            setattr(self, attribute, None)
+            threading.Thread(target=models.clear, name="model-release", daemon=True).start()
+
+    def _release_dictation_engine(self):
+        """Активные фразы держат свою ссылку на движок до последней вставки."""
+        self._cancel_dictation_timeout()
+        self._release_model("_dictation_engine")
+
     def _warm_dictation_engine(self):
-        """Загрузить модель распознавания в фоне при старте: иначе первая диктовка платит загрузку."""
+        """Загрузка параллельно открытию микрофона или заранее по выбору пользователя."""
+        self._cancel_dictation_timeout()
         key = (self.settings.get("asr_engine", "gigaam"), self.settings.get("whisper_model", tr_mod.DEFAULT_MODEL),
                self._asr_language())
         if getattr(self, "_dictation_key", None) != key:
             self._dictation_key = key
-            self._dictation_engine = None
-        engine = getattr(self, "_dictation_engine", None)
+            self._release_dictation_engine()
+        engine = self._dictation_engine
         if engine is None:
             try:
                 engine = self._dictation_engine = self.make_asr_engine(dictating=True)
@@ -775,7 +804,7 @@ class App(MainWindow):
                 and previous["writer"].selection == writer.selection):
             # Предыдущая фраза ещё в очереди. Её вставка сдвинет каретку в том же поле.
             writer = previous["writer"]
-        state = self._dictation_sessions[sid] = {
+        self._dictation_sessions[sid] = {
             "writer": writer, "inserted": "", "completed": "", "phrase": dictation.Phrase(), "blocked": False,
             "last_live": time.monotonic() - dictation.LIVE_INTERVAL + 0.45,
             "auto": bool(self.settings.get("dictation_auto_phrases", True)),
@@ -803,6 +832,9 @@ class App(MainWindow):
             if cap.full:                                  # лимит или ошибка микрофона
                 self._finish_dictation()
                 return
+            # Не замыкаем состояние с моделью в рекурсивном таймере: оно должно
+            # освобождаться сразу после финального результата, не дожидаясь GC.
+            state = self._dictation_sessions[sid]
             if state["auto"]:
                 # Отделить паузу вовремя, даже если предыдущий снимок ещё распознаётся.
                 phrase = cap.take_paused()
@@ -906,8 +938,11 @@ class App(MainWindow):
                 self._dictation_sessions.pop(sid, None)
                 if sid == self._dictation_sid:
                     self._close_dictation_toast()
-                if not self._dictation_sessions and getattr(self, "tq", None) is not None:
-                    self.tq.set_paused(self._pause_transcription())
+                if not self._dictation_sessions:
+                    if getattr(self, "tq", None) is not None:
+                        self.tq.set_paused(self._pause_transcription())
+                    if self._dictation_engine is not None and not self.settings.get("dictation_prewarm"):
+                        self._dictation_idle_job = self.root.after(10 * 60 * 1000, self._release_dictation_engine)
                 if full.strip():
                     self._last_dictation = full.strip()
                 if state["blocked"] and full.strip():
@@ -1023,19 +1058,23 @@ class App(MainWindow):
                 return
             tried = self.__dict__.setdefault("_catchup_tried", set())
             limit = time.time() - self.CATCH_UP_DAYS * 86400
-            todo = []
-            for it in rec_mod.list_recordings(self.rec_folder):
+            items = rec_mod.list_recordings(self.rec_folder, meta_cache=self._record_meta)
+            todo, summaries = [], []
+            auto_summary = self.auto_summary.get()
+            for it in items:
                 p = it["path"]
                 if str(p) in tried:
                     continue
-                if tr_mod.has_transcript(p):               # расшифровка есть, итогов нет — тоже догоняем
+                if it["has_transcript"]:                   # расшифровка есть, итогов нет — тоже догоняем
+                    if it["has_summary"] or not auto_summary:
+                        continue
                     try:
                         recent = p.with_suffix(".transcript.json").stat().st_mtime >= limit
                     except OSError:
                         recent = False
-                    if self.auto_summary.get() and recent and not self.summary_path(p).exists():
+                    if recent:
                         tried.add(str(p))
-                        self.request_summary(p, automatic=True)
+                        summaries.append(p)
                     continue
                 if it.get("audio_deleted") or it.get("no_audio_sources"):
                     continue
@@ -1045,15 +1084,19 @@ class App(MainWindow):
                 except OSError:
                     continue
                 todo.append(p)
-            if not todo:
-                return
-            tried.update(str(p) for p in todo)
-            q = self.transcribe_queue()
-            q.set_paused(self._pause_transcription())
-            added = [p for p in todo if q.add(p)]
-            if added:
-                self._journal_note("Расшифровка поставлена в очередь", f"Записи без расшифровки: {len(added)}", "auto")
-                self.refresh_records()
+            added = []
+            if todo:
+                tried.update(str(p) for p in todo)
+                q = self.transcribe_queue()
+                q.set_paused(self._pause_transcription())
+                added = [p for p in todo if q.add(p)]
+                if added:
+                    self._journal_note("Расшифровка поставлена в очередь", f"Записи без расшифровки: {len(added)}", "auto")
+            # Архив уже прочитан: ставим всю серию в очередь и обновляем список один раз.
+            if summaries and self._queue_summaries(summaries, automatic=True):
+                self._next_summary(items=items)
+            elif added:
+                self.refresh_records(items=items)
                 self.refresh_status()
         except Exception:
             self.log.exception("Догоняющая расшифровка")
@@ -1076,27 +1119,67 @@ class App(MainWindow):
         wav = Path(wav)
         return wav.with_name(wav.stem + ".summary.json")
 
-    def make_protocol(self, wav, notify=""):
+    def make_protocol(self, wav, notify="", *, open_after=False):
+        wav = Path(wav)
         try:
             path = report_mod.write_protocol(wav)
         except Exception:
             self.log.exception("Протокол не создан")
-            return None
+            path = None
+        if path is None:
+            if open_after:
+                messagebox.showinfo("Протокол", "Протокол появится после расшифровки встречи.", parent=self.root)
+            return
+        previous = self._protocol_jobs.get(wav, {})
+        self._protocol_jobs[wav] = {"notify": notify or previous.get("notify"),
+                                    "open": open_after or previous.get("open")}
+        self._next_protocol()
+        self.refresh_status()
+
+    def _next_protocol(self):
+        """Собираем по одному документу, даже если одновременно закончились несколько встреч."""
+        if self._protocol_busy or not self._protocol_jobs:
+            return
+        wav, job = next(iter(self._protocol_jobs.items()))
+        self._protocol_busy = True
+
+        def worker():
+            try:
+                data = report_mod.prepare_docx(wav)
+            except Exception:
+                self.log.exception("Протокол Word не создан, остаётся HTML")
+                data = None
+            self._ui_calls.put((self._protocol_ready, (wav, job, data)))
+
+        threading.Thread(target=worker, name="protocol", daemon=True).start()
+
+    def _protocol_ready(self, wav, job, data):
         try:
-            # Основной протокол — документ Word: открывается в Word, его удобно править и пересылать.
-            path = report_mod.write_docx(wav) or path
-        except Exception:
-            self.log.exception("Протокол Word не создан, остаётся HTML")
-        if path is not None:
+            # Удаление снимает задание, правка заголовка или голосов заменяет его новым.
+            if self._protocol_jobs.get(wav) is not job:
+                return
+            del self._protocol_jobs[wav]
+            path = report_mod.protocol_paths(wav)[0]
+            if not path.is_file():
+                return
+            if data is not None:
+                try:
+                    path = report_mod.save_docx(wav, data)
+                except OSError:
+                    self.log.exception("Не удалось сохранить Word, остаётся HTML")
             self._journal_note("Протокол готов", path.name, "auto", file=path.name)
-            if notify:
-                self.toast(notify, path)
+            if job["open"]:
+                self.open_path(path)
+            if job["notify"]:
+                self.toast(job["notify"], path)
             if self.settings.get("kanban_token") and self.settings.get("kanban_auto", True):
                 self.kanban_push(wav)
             if self.crm_configured() and self.settings.get("crm_auto", True):
                 self.crm_push(wav)
-        self.refresh_records()
-        return path
+        finally:
+            self._protocol_busy = False
+            self._next_protocol()
+            self.refresh_status()
 
     # ------------------------------------------------------------------
     # Канбан: отправка встреч во вкладку «Встречи»
@@ -1381,6 +1464,11 @@ class App(MainWindow):
             win.attributes("-topmost", True)
             frame = ttk.Frame(win, padding=8 if compact else 12, relief="solid")
             frame.pack()
+            # Первый поиск шрифта для эмодзи на Windows может задержать «Говорите» на секунду.
+            if compact and text.startswith("🎙 ") and self._tools.get("mic"):
+                text = text.removeprefix("🎙 ")
+                win.mic_icon = self._tools["mic"]
+                ttk.Label(frame, image=win.mic_icon).pack(side="left")
             win.label = ttk.Label(frame, text=text, font=("Segoe UI", 9 if compact else 10, "bold"),
                                   wraplength=200 if compact else 320)
             win.label.pack(anchor="w")
@@ -2503,6 +2591,7 @@ class App(MainWindow):
 
     def quit_app(self):
         self._closing = True
+        self._cancel_search()
         if self._ui_job is not None:
             self.root.after_cancel(self._ui_job)
         if getattr(self, "dictation_cap", None) is not None:
@@ -2567,18 +2656,25 @@ class App(MainWindow):
         if self.summary_path(wav).exists() and not rerun:
             self.refresh_records()
             return
-        if str(self.analysis_source) == str(wav) or any(str(w) == str(wav) for w, _a in self.summary_jobs):
+        if self._queue_summaries([wav], automatic):
+            self._next_summary()
+
+    def _queue_summaries(self, paths, automatic):
+        queued = {w for w, _ in self.summary_jobs}
+        queued.add(self.analysis_source)
+        new = [w for w in paths if w not in queued]
+        self.summary_jobs.extend((w, automatic) for w in new)
+        return bool(new)
+
+    def _next_summary(self, *, items=None):
+        if not self.summary_jobs:
             return
-        self.summary_jobs.append((wav, automatic))
-        self._next_summary()
-        self.refresh_records()
+        if not self.analysis_running and not (self.auto_pause.get() and self.detector.blocks_analysis):
+            self._start_next_summary()
+        self.refresh_records(items=items)
         self.refresh_status()
 
-    def _next_summary(self):
-        if self.analysis_running or not self.summary_jobs:
-            return
-        if self.auto_pause.get() and self.detector.blocks_analysis:
-            return                                   # продолжим после встречи (resume_after_meeting)
+    def _start_next_summary(self):
         wav, automatic = self.summary_jobs.pop(0)
         try:
             text = tr_mod.output_paths(wav)[0].read_text(encoding="utf-8-sig", errors="replace")
@@ -2618,8 +2714,6 @@ class App(MainWindow):
         self.analysis_cancel.clear()
         self.analysis_running = True
         src = self.analysis_source
-        self.refresh_records()
-        self.refresh_status()
 
         def worker():
             try:

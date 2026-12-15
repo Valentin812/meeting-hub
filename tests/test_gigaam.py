@@ -1,7 +1,11 @@
 import io
+import json
 import sys
+import tempfile
 import unittest
+import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -97,8 +101,7 @@ class SplitTests(unittest.TestCase):
 
 class EngineTests(unittest.TestCase):
     def engine(self):
-        import tempfile
-        e = gigaam.GigaAM(tempfile.mkdtemp())
+        e = gigaam.GigaAM(self.enterContext(tempfile.TemporaryDirectory()))
         e.model = FakeRecognizer()
         return e
 
@@ -110,6 +113,35 @@ class EngineTests(unittest.TestCase):
         self.assertLess(seg[0]["end"], seg[1]["start"])
         self.assertEqual(len(seen), 2)
         self.assertEqual(e.model.calls, 2)
+
+    def test_wav_blocks_keep_speech_crossing_a_boundary_and_whisper_fallback(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wav = folder / "test.wav"
+        pcm = np.concatenate([silence(1), tone(3), silence(1), tone(2), silence(1)]).astype(np.float32)
+        pcm = (pcm * 32767).astype("<i2")
+        with wave.open(str(wav), "wb") as w:
+            w.setparams((2, 2, R, 0, "NONE", "NONE"))
+            w.writeframes(np.stack([np.zeros_like(pcm), pcm], axis=1).tobytes())
+        x = pcm.astype(np.float32) / 32768
+        primary = gigaam.GigaAM(folder)
+        primary.model = FakeRecognizer()
+        expected = tr.merge([], primary.transcribe(x))
+        engine = gigaam.GigaAMWithFallback(primary, Whisper())
+        read = wave.Wave_read.readframes
+        with mock.patch.object(tr, "BLOCK_SAMPLES", 2 * R), \
+                mock.patch.object(wave.Wave_read, "readframes", autospec=True, side_effect=read) as calls:
+            tr.transcribe_file(wav, engine)
+            self.assertLess(max(c.args[1] for c in calls.call_args_list), len(pcm))
+            # Один общий проход для уровней обоих каналов, затем только фрагменты с речью.
+            self.assertLess(sum(c.args[1] for c in calls.call_args_list), 2 * len(pcm))
+        result = json.loads(tr.output_paths(wav)[1].read_text(encoding="utf-8"))
+        self.assertEqual(result["segments"], expected)
+        self.assertEqual(result["duration_sec"], 8)
+        self.assertEqual(engine.fallback.used, 0)
+        with mock.patch.object(primary, "transcribe", side_effect=RuntimeError("сбой")), \
+                mock.patch.object(engine.fallback, "transcribe", return_value=[]) as fallback:
+            tr.transcribe_file(wav, engine)
+            np.testing.assert_array_equal(fallback.call_args.args[0], x)
 
     def test_quiet_dictation_bypasses_meeting_splitter(self):
         engine = self.engine()
@@ -152,7 +184,6 @@ class EngineTests(unittest.TestCase):
         self.assertLess(words[-1]["end"], 1.7)
 
     def test_download_files(self):
-        import tempfile
         asked = []
 
         class Resp(io.BytesIO):
@@ -164,7 +195,7 @@ class EngineTests(unittest.TestCase):
             asked.append(url.rsplit("/", 1)[1])
             return Resp(b"\0" * gigaam.MIN_BYTES[asked[-1]])
 
-        base = Path(tempfile.mkdtemp())
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.assertFalse(gigaam.model_ready(base))
         marks = []
         gigaam.download_model(base, marks.append, opener=opener)
@@ -173,10 +204,10 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in gigaam.model_dir(base).parent.iterdir()), [gigaam.MODEL_NAME])
         self.assertEqual(sorted(p.name for p in gigaam.model_dir(base).iterdir()), sorted(gigaam.FILES))
         with self.assertRaises(gigaam.GigaAMError):                      # обрезанный файл не принимаем
-            gigaam.download_model(Path(tempfile.mkdtemp()), opener=lambda url, timeout=0: Resp(b"junk"))
+            gigaam.download_model(base / "short", opener=lambda url, timeout=0: Resp(b"junk"))
         def broken(url, timeout=0):
             raise OSError("нет сети")
-        b2 = Path(tempfile.mkdtemp())
+        b2 = base / "offline"
         with self.assertRaises(gigaam.GigaAMError):
             gigaam.download_model(b2, opener=broken)
         self.assertFalse(gigaam.model_ready(b2))

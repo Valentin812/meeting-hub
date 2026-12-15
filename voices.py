@@ -311,11 +311,6 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
-def _other_audio(wav):
-    mine, theirs = tr.read_channels(wav)
-    return theirs if len(theirs) else mine
-
-
 def _windows(seg):
     start, end = float(seg.get("start", 0)), float(seg.get("end", 0))
     dur = end - start
@@ -335,9 +330,9 @@ def analyze(wav, embedder, profiles, progress=None, should_stop=None, speakers=N
     js = tr.output_paths(wav)[1]
     data = json.loads(js.read_text(encoding="utf-8"))
     segs = data.get("segments") or []
-    audio = _other_audio(wav) if wav.exists() else None
-    if audio is None:
+    if not wav.exists():
         raise VoicesError("аудио удалено — голоса определить нельзя")
+    audio = tr.WavChannel(wav, 1)
     items = []                     # (индекс реплики, начало, конец, вектор)
     todo = [(i, s) for i, s in enumerate(segs) if (s.get("speaker_raw") or s.get("speaker")) in OTHERS]
     for n, (i, s) in enumerate(todo):
@@ -440,7 +435,7 @@ def reassign_segments(wav, indexes, name, embedder, profiles):
         raise VoicesError("не выбрано ни одной реплики")
     if not wav.exists():
         raise VoicesError("аудио удалено — по звуку голос не запомнить")
-    audio = _other_audio(wav)
+    audio = tr.WavChannel(wav, 1)
     vecs, seconds = [], 0.0
     for i in idx:
         s = segs[i]

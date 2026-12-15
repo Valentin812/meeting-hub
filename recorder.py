@@ -964,32 +964,64 @@ def recover_unfinished(folder, rate=RATE):
     return recovered
 
 
-def list_recordings(folder):
+def file_signature(entry):
+    """Версия документа по Path или уже полученной записи scandir."""
+    try:
+        st = entry.stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def display_meta(wav, cache, signature):
+    """Общий кэш списка и карточки. Перед отправкой в облако описание читается заново."""
+    if cache is None:
+        return privacy.read_meta(wav)
+    old, cached = cache.get(wav, (None, None))
+    if signature and old == signature:
+        return cached
+    meta = privacy.read_meta(wav)
+    if signature and not meta.get("metadata_error"):
+        cache[wav] = (signature, meta)
+    else:
+        cache.pop(wav, None)
+    return meta
+
+
+def list_recordings(folder, *, meta_cache=None):
     """Список сохранённых записей (новые первыми) с данными из JSON рядом с файлом."""
     folder = Path(folder)
     items = []
-    if not folder.exists():
+    # В Windows scandir уже получает размер и время записи. Не открываем каждый
+    # WAV и его соседей повторно, чтобы выяснить, какие документы готовы.
+    try:
+        with os.scandir(folder) as entries:
+            files = {Path(e.path): e for e in entries}
+    except FileNotFoundError:
         return items
-    wavs = [w for w in folder.glob("*.wav") if not w.name.endswith(".part.wav")]
-    have = {w.stem for w in wavs}
+    wavs = {p for p in files if p.suffix.lower() == ".wav" and not p.name.lower().endswith(".part.wav")}
     # Аудио удалено по сроку хранения, а расшифровка осталась — встреча остаётся в списке.
-    for tj in folder.glob("*.transcript.json"):
-        stem = tj.name[:-len(".transcript.json")]
-        if stem not in have:
-            wavs.append(folder / (stem + ".wav"))
+    wavs.update(p.with_suffix("").with_suffix(".wav") for p in files if p.name.lower().endswith(".transcript.json"))
+    if meta_cache is not None:
+        for gone in meta_cache.keys() - wavs:
+            del meta_cache[gone]
     for wav in wavs:
-        meta = privacy.read_meta(wav)
-        if not wav.exists():
-            items.append({"path": wav, "size": 0, "duration_sec": meta.get("duration_sec", 0), **meta,
-                          "audio_deleted": True})
-            continue
-        if "duration_sec" not in meta:
+        entry = files.get(wav.with_suffix(".json")) if meta_cache is not None else None
+        meta = display_meta(wav, meta_cache, file_signature(entry) if entry else None)
+        item = {**meta, "path": wav, "has_summary": wav.with_suffix(".summary.json") in files,
+                "has_transcript": wav.with_suffix(".txt") in files and wav.with_suffix(".transcript.json") in files}
+        try:
+            item["size"] = files[wav].stat().st_size
+        except (KeyError, OSError):
+            item.update(size=0, audio_deleted=True)
+            item.setdefault("duration_sec", 0)
+        if "duration_sec" not in item:
             try:
                 with wave.open(str(wav), "rb") as r:
-                    meta["duration_sec"] = round(r.getnframes() / r.getframerate(), 1)
+                    item["duration_sec"] = round(r.getnframes() / r.getframerate(), 1)
             except (OSError, EOFError, wave.Error):
-                meta["duration_sec"] = 0
-        items.append({"path": wav, "size": wav.stat().st_size, **meta})
+                item["duration_sec"] = 0
+        items.append(item)
     items.sort(key=lambda m: m["path"].name, reverse=True)
     return items
 

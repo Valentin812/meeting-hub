@@ -76,6 +76,20 @@ class Report(unittest.TestCase):
     def test_word_protocol_nothing(self):
         self.assertIsNone(report.write_docx(self.wav))
 
+    @unittest.skipUnless(report.docx_available(), "нет python-docx")
+    def test_long_word_transcript_preserves_speakers_and_line_breaks(self):
+        from docx import Document
+        segments = [dict(SEGS[i % 2], start=i, text=f"Реплика {i} & <текст>\tда\nещё") for i in range(8)]
+        tr.output_paths(self.wav)[1].write_text(json.dumps({"segments": segments}), encoding="utf-8")
+        doc = Document(report.write_docx(self.wav))
+        lines = doc.paragraphs[-len(segments):]
+        for p, s in zip(lines, segments):
+            self.assertEqual(p.text, f"{tr.stamp(s['start'])}  {s['speaker']}: {s['text']}")
+            self.assertTrue(p.runs[1].bold)
+        colors = [p.runs[1].font.color.rgb for p in lines]
+        self.assertNotEqual(colors[0], colors[1])
+        self.assertEqual(colors, colors[:2] * 4)
+
     def test_summary_without_transcript(self):
         self.put_summary()
         self.assertIsNotNone(report.write_protocol(self.wav))

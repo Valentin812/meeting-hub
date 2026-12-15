@@ -426,12 +426,16 @@ def _elements(root, st, pal, k, P):
         normal = accent if pixel else mix(colors["border"], colors["muted"], .45)
         rows_n = thumb_rows(sw, sh, sm, normal, outer, pixel)
         rows_h = thumb_rows(sw, sh, sm, ahov if pixel else colors["muted"], outer, pixel)
+        # У длинного бегунка тоже не повторяем короткую картинку десятки раз.
+        for rows in (rows_n, rows_h):
+            rows[sh // 2:sh // 2] = [rows[sh // 2]] * 160
         if not vert:
             rows_n = [list(c) for c in zip(*rows_n)]
             rows_h = [list(c) for c in zip(*rows_h)]
         name = P + "%s.thumb" % style
         edge = px(8)
         element(name, img(rows_n), ("active", img(rows_h)),
+                width=sw if vert else sh, height=sh if vert else sw,
                 border=(0, edge, 0, edge) if vert else (edge, 0, edge, 0), sticky="nswe")
         layout(style + ".TScrollbar", [("%s.Scrollbar.trough" % orient, {"sticky": "ns" if vert else "we",
                                                                          "children": [(name, {"expand": "1", "sticky": "nswe"})]})],

@@ -86,6 +86,27 @@ class Cleanup(Base):
         self.assertEqual(gone["size"], 0)
         self.assertEqual(gone["duration_sec"], 60)
 
+    def test_list_reuses_only_unchanged_metadata(self):
+        wav = self.rec("20260901_100000", 1)
+        other = self.rec("20260902_100000", 2)
+        cache = {}
+        recorder.list_recordings(self.dir, meta_cache=cache)
+        wav.with_suffix(".json").write_text('{"title":"edited", "confidential":true}', encoding="utf-8")
+        wav.with_suffix(".summary.json").write_text("{}", encoding="utf-8")
+        wav.with_suffix(".txt").unlink()
+        with mock.patch.object(recorder.privacy, "read_meta", wraps=recorder.privacy.read_meta) as read:
+            items = recorder.list_recordings(self.dir, meta_cache=cache)
+            read.assert_called_once_with(wav)
+        self.assertEqual(items[1]["title"], "edited")
+        self.assertTrue(items[1]["confidential"] and items[1]["has_summary"])
+        self.assertFalse(items[1]["has_transcript"])
+        other.unlink()
+        other.with_suffix(".transcript.json").unlink()
+        wav.with_suffix(".json").write_text("{", encoding="utf-8")
+        item, = recorder.list_recordings(self.dir, meta_cache=cache)
+        self.assertTrue(item["metadata_error"] and item["confidential"])
+        self.assertNotIn(other, cache)
+
 
 class Updates(unittest.TestCase):
     REL = [{"tag_name": "v6.0.1", "assets": [], "html_url": "u1"},
@@ -108,6 +129,22 @@ class Updates(unittest.TestCase):
 
 
 class Search(Base):
+    def test_interrupted_search_stops_before_reading_next_meeting(self):
+        for i in range(3):
+            self.rec(f"2026100{i + 1}_100000", 1)
+        with mock.patch.object(daily, "_texts", wraps=daily._texts) as load:
+            self.assertIsNone(daily.search_hits(self.dir, "привет", cancelled=lambda: load.called))
+            self.assertEqual(load.call_count, 1)
+
+    def test_search_reuses_list_titles_with_current_transcripts(self):
+        wav = self.rec("20261001_100000", 1, meta={"title": "Планёрка"})
+        items = recorder.list_recordings(self.dir)
+        wav.with_suffix(".txt").write_text("Уточним стоимость.", encoding="utf-8")
+        with mock.patch.object(daily, "_read_raw", wraps=daily._read_raw) as read:
+            hits = daily.search_hits(self.dir, "планёрка стоимость", items=items)
+            self.assertIn("стоимость", hits[wav.stem]["snippet"])
+            self.assertNotIn(mock.call(wav.with_suffix(".json")), read.call_args_list)
+
     def test_finds_by_title_transcript_and_summary(self):
         self.rec("20261001_100000", 1, meta={"window": "Планёрка отдела продаж"})
         self.rec("20261002_100000", 1, text="[00:00:01] Собеседники: обсудим бюджет на ноябрь")

@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -133,6 +134,18 @@ class VoicesTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in sp["clusters"] if c["name"] == "Ольга"), 1)
         with self.assertRaises(voices.VoicesError):
             voices.reassign_segments(wav, [], "Ольга", FakeEmbedder(), self.profiles)
+
+    def test_reassign_only_reads_the_selected_speaker_clip(self):
+        wav = make_meeting(self.tmp / "clip", [("A", 10), ("B", 3)])
+        audio = np.stack([tone(FREQS["A"], 13), tone(FREQS["B"], 13)], axis=1)
+        with wave.open(str(wav), "wb") as w:
+            w.setparams((2, 2, RATE, 0, "NONE", "NONE"))
+            w.writeframes(audio.tobytes())
+        embedder = mock.Mock(wraps=FakeEmbedder())
+        with mock.patch.object(wave.Wave_read, "readframes", autospec=True, side_effect=wave.Wave_read.readframes) as read:
+            voices.reassign_segments(wav, [1], "Иван", embedder, self.profiles)
+        self.assertEqual(sum(call.args[1] for call in read.call_args_list), RATE * 3)
+        np.testing.assert_array_equal(embedder.embed.call_args.args[0], audio[-RATE * 3:, 1] / 32768)
 
     def test_clip_segments_and_game_rounds(self):
         wav = make_meeting(self.tmp / "g", [("A", 6), ("B", 7), ("A", 5), ("B", 6)])
