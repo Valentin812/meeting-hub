@@ -71,7 +71,8 @@ class Tray:
                  on_confidential=lambda: None, is_confidential=lambda: False,
                  on_sounds=None, sounds_muted=lambda: False, on_dictate=None,
                  on_restore=None, in_meeting=lambda: False, on_hold_mic=None, on_copy_dictation=None,
-                 on_settings=None, auto_mic=lambda: False, dictation_state=lambda: (False, False, "")):
+                 on_settings=None, auto_mic=lambda: False, dictation_state=lambda: (False, False, ""),
+                 on_menu=None):
         self.on_open, self.on_record, self.on_quit = on_open, on_record, on_quit
         self.on_mute, self.is_muted = on_mute, is_muted
         self.on_mute_system, self.is_system_muted = on_mute_system, is_system_muted
@@ -80,6 +81,7 @@ class Tray:
         self.on_dictate = on_dictate
         self.on_copy_dictation = on_copy_dictation
         self.on_settings, self.auto_mic, self.dictation_state = on_settings, auto_mic, dictation_state
+        self.on_menu = on_menu
         self.on_restore, self.in_meeting, self.on_hold_mic = on_restore, in_meeting, on_hold_mic
         self.is_recording = is_recording
         self.elapsed = elapsed
@@ -107,10 +109,11 @@ class Tray:
         return "Снова писать звук ПК" if muted else "Не писать звук ПК"
 
     @staticmethod
-    def left_click_opens_menu(icon):
-        """Щелчок левой кнопкой по значку показывает то же меню, что и правой. False — не вышло (останется
-        стандартное действие: открыть окно)."""
+    def left_click_opens_menu(icon, tray=None):
+        """Обе кнопки открывают панель. При недоступности панели остаётся штатное меню pystray."""
         try:
+            import ctypes
+            from ctypes import wintypes
             from pystray._util import win32
             handlers = icon._message_handlers
             orig = handlers[win32.WM_NOTIFY]
@@ -119,6 +122,15 @@ class Tray:
             return False
 
         def handler(wparam, lparam):
+            if lparam in (left, right) and tray is not None and tray.on_menu:
+                try:
+                    # Координаты нужны в момент щелчка, а не когда Tk разберёт очередь.
+                    pos = wintypes.POINT()
+                    win32.GetCursorPos(ctypes.byref(pos))
+                    tray.on_menu(pos.x, pos.y)
+                    return 0
+                except Exception:
+                    pass
             return orig(wparam, right if lparam == left else lparam)
         handlers[win32.WM_NOTIFY] = handler
         return True
@@ -166,7 +178,7 @@ class Tray:
         import pystray
         menu = self._menu()
         self.icon = pystray.Icon("MeetingHub", make_image(), "Meeting Hub", menu)
-        self.left_menu = self.left_click_opens_menu(self.icon)
+        self.left_menu = self.left_click_opens_menu(self.icon, self)
         self.icon.run_detached()
         return self
 

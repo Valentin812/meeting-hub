@@ -55,7 +55,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.23"
+APP_VERSION = "7.45.24"
 
 import support
 from support import app_dir, data_dir
@@ -431,6 +431,7 @@ class App(MainWindow):
         self._dictation_idle_job = None
         self._last_dictation = ""
         self.tray = None                 # значок в трее создаётся в конце __init__
+        self._tray_panel = None
         self.update_found = None
         self._update_toast = None
         self.wizard = None
@@ -507,6 +508,8 @@ class App(MainWindow):
         self.drain_ui_calls()
         if not self._closing:
             self._ui_job = self.root.after(40, self._pump_ui)
+            if getattr(self, "_tray_panel", None) is not None:
+                return  # временный фокус меню не означает смену поля диктовки
             for state in self._dictation_sessions.values():
                 if not state["blocked"] and state["writer"].moved():
                     state["blocked"] = True
@@ -814,9 +817,12 @@ class App(MainWindow):
 
     def toggle_dictation(self):
         cap = getattr(self, "dictation_cap", None)
+        panel = getattr(self, "_tray_panel", None)
+        if panel is not None:
+            panel.close()  # также при нажатии горячих клавиш поверх меню
         try:
             if cap is None:
-                self._start_dictation()
+                self._start_dictation(panel.input_target if panel is not None else None)
             else:
                 self._finish_dictation()
         except Exception as e:
@@ -827,9 +833,10 @@ class App(MainWindow):
             self._journal_note("Голосовой ввод: ошибка", f"{type(e).__name__}: {e}", "auto")
             self.toast(f"Голосовой ввод: ошибка — {e}", seconds=10)
 
-    def _start_dictation(self):
+    def _start_dictation(self, writer=None):
         my_cap = self.dictation_cap = dictation.MicCapture().start()
-        writer = dictation.InputTarget()
+        if writer is None:
+            writer = dictation.InputTarget()
         self._warm_dictation_engine()
         if self._dictation_engine is None:
             raise dictation.DictationError("не удалось запустить распознавание")
@@ -946,6 +953,11 @@ class App(MainWindow):
 
     def _dictation_result(self, sid, kind, target, error, attempt=0):
         state = self._dictation_sessions[sid]
+        if getattr(self, "_tray_panel", None) is not None and not state["blocked"]:
+            # Результаты последовательны: до обработки этого следующий не придёт.
+            # После закрытия меню writer ещё раз проверит исходное поле и каретку.
+            self._tray_panel.after_close = lambda: self._dictation_result(sid, kind, target, error, attempt)
+            return
         if not state["blocked"] and attempt < 20 and dictation.modifiers_down():
             # Дождаться отпускания клавиш сочетания завершения.
             self.root.after(40, self._dictation_result, sid, kind, target, error, attempt + 1)
@@ -2662,12 +2674,30 @@ class App(MainWindow):
         return (getattr(self, "dictation_cap", None) is not None, bool(self._last_dictation),
                 hotkey if getattr(self, "hotkey", None) else "")
 
+    def _show_tray_menu(self, x, y):
+        if self._closing or self.tray is None:
+            return
+        if self._tray_panel is not None:
+            self._tray_panel.close()
+            return
+        try:
+            from ui_tray import TrayPanel
+            self._tray_panel = TrayPanel(self)
+            self._tray_panel.show((x, y))
+        except Exception:
+            self.log.exception("Не удалось открыть панель у часов")
+            self.tray.on_menu = None
+            if self._tray_panel is not None:
+                self._tray_panel.close(restore=False)
+            self.show_window()
+
     def start_tray(self):
         if not tray_mod.available():
             return
         put = self._ui_calls.put
         try:
             self.tray = tray_mod.Tray(on_open=lambda: put((self.show_window, ())),
+                                      on_menu=lambda x, y: put((self._show_tray_menu, (x, y))),
                                       on_settings=lambda: put((self._tray_settings, ())),
                                       on_record=lambda: put((self.toggle_recording_button, ())),
                                       on_quit=lambda: put((self.quit_app, ())),
@@ -2696,6 +2726,8 @@ class App(MainWindow):
 
     def quit_app(self):
         self._closing = True
+        if self._tray_panel is not None:
+            self._tray_panel.close(restore=False)
         self._cancel_search()
         if self._ui_job is not None:
             self.root.after_cancel(self._ui_job)

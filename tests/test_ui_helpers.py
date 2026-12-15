@@ -16,6 +16,15 @@ except ImportError:          # нет tkinter (например, в минима
 
 @unittest.skipIf(ui_main is None, "tkinter недоступен")
 class Helpers(unittest.TestCase):
+    def test_tray_menu_fits_monitor_with_taskbar_on_any_edge(self):
+        from ui_tray import menu_geometry
+        area = (-1280, -180, 0, 620)
+        self.assertEqual(menu_geometry((-50, 640), area, 330, 400, 8), "330x400+-388+212")
+        self.assertEqual(menu_geometry((-1170, -195), area, 330, 400, 8), "330x400+-1162+-172")
+        self.assertEqual(menu_geometry((-1300, 55), area, 330, 400, 8), "330x400+-1272+63")
+        self.assertEqual(menu_geometry((20, 520), area, 330, 400, 8), "330x400+-338+112")
+        self.assertEqual(menu_geometry((220, 360), (40, 20, 360, 340), 350, 460, 8), "304x304+48+28")
+
     def test_day_label(self):
         today = date(2026, 10, 26)
         self.assertEqual(ui_main.day_label("20261026_100500", today), "Сегодня")

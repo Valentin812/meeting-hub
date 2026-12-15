@@ -555,6 +555,65 @@ def check_popup(root, win):
         assert btn.winfo_height() >= btn.winfo_reqheight()
 
 
+def check_tray_panel(app):
+    """Панель работает и с закрытым главным окном, в том числе при смене состояния под курсором."""
+    from unittest.mock import patch
+    import theme
+
+    root, rec = app.root, app.recorder
+    root.withdraw()
+    root.update()
+    images = set(root.tk.call("image", "names"))
+    assert app.tray and app.tray.on_menu
+    with patch.object(theme, "windows_dark", return_value=True), patch.object(rec, "elapsed", return_value=3725) as elapsed:
+        app.tray.on_menu(480, 450)
+        app.drain_ui_calls()
+        root.update()
+        menu = app._tray_panel
+        assert menu and menu.winfo_ismapped() and root.state() == "withdrawn"
+        canvas = menu.canvas
+        assert canvas.cget("bg") == theme.THEMES["graphite"]["surface"]
+        assert "restore" not in menu.rows and "copy" not in menu.rows
+        assert canvas.itemcget("timer", "text") == "01:02:05"
+        items = canvas.find_all()
+        elapsed.return_value += 1
+        app.refresh_status()
+        assert canvas.itemcget("timer", "text") == "01:02:06" and canvas.find_all() == items
+
+        def click(key, before_release=None):
+            x1, y1, x2, y2 = canvas.bbox(menu.rows[key][0])
+            x, y = (x1 + x2) // 2, (y1 + y2) // 2
+            canvas.event_generate("<ButtonPress-1>", x=x, y=y)
+            if before_release:
+                before_release()
+            canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
+            root.update()
+            assert menu.winfo_ismapped()
+
+        click("mic")
+        assert rec.mic_muted and not rec.mic_hold
+        click("mic", lambda: rec.set_mic_muted(False))
+        assert not rec.mic_muted
+        click("hold")
+        assert rec.mic_muted and rec.mic_hold and "hold" not in menu.rows
+        click("mic")
+        assert not rec.mic_muted and not rec.mic_hold
+        for key, flag in (("system", "system_muted"), ("private", "confidential")):
+            click(key)
+            assert getattr(rec, flag)
+            click(key)
+            assert not getattr(rec, flag)
+        menu.event_generate("<Home>")
+        menu.event_generate("<Down>")
+        assert menu.selected == "record"
+        menu.event_generate("<Escape>")
+        root.update()
+        assert app._tray_panel is None and not menu.winfo_exists() and root.state() == "withdrawn"
+        assert not set(root.tk.call("image", "names")) - images
+    root.deiconify()
+    root.update()
+
+
 def check_ui():
     # Работаем на копии, чтобы не трогать файл обучения в репозитории.
     work = Path(tempfile.mkdtemp())
@@ -707,6 +766,7 @@ def check_ui():
                 assert "ручного включения" in app.substatus.cget("text")
             control.invoke()
             assert getattr(app.recorder, flag) == initial
+        check_tray_panel(app)
         app.user_action("manual_end")
         assert app.recorder is None
         wait_saved()

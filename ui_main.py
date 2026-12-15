@@ -1697,6 +1697,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             if self.tray is not None:
                 tip = text.replace("●", "").strip() + ("\n" + work.replace("⟳", "").strip() if work else "")
                 self.tray.update("Meeting Hub · " + tip)
+                if self._tray_panel is not None:
+                    self._tray_panel.refresh()
         except tk.TclError:
             pass
         self.check_recording_health()
@@ -1797,7 +1799,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         cb2.pack(anchor="w")
         if self.tray is None:
             cb2.state(["disabled"])
-        hint(p, "Выйти полностью — правой кнопкой по значку у часов → «Выход».")
+        hint(p, "Выйти полностью — нажмите на значок у часов → «Выход».")
         d_on = tk.BooleanVar(value=bool(s.get("dictation_enabled", True)))
         ttk.Checkbutton(p, text="Голосовой ввод по сочетанию клавиш", variable=d_on).pack(anchor="w")
         drow = ttk.Frame(p); drow.pack(anchor="w", padx=(28, 0))
