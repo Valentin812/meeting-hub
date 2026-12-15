@@ -22,6 +22,11 @@ def contrast(a, b):
 
 
 class ThemeTests(unittest.TestCase):
+    def test_corner_popup_respects_taskbar_and_negative_monitor_coordinates(self):
+        self.assertEqual(theme.corner_geometry((40, 0, 1920, 1000), 300, 120, 12), "300x120+1608+868")
+        self.assertEqual(theme.corner_geometry((-1024, -180, 0, 500), 300, 120, 12), "300x120+-312+368")
+        self.assertEqual(theme.corner_geometry((50, -640, 690, -10), 900, 920, 20), "600x590+70+-620")
+
     def test_all_colors_valid(self):
         for name, p in theme.THEMES.items():
             for key, val in p.items():

@@ -218,6 +218,99 @@ def auto_scroll(widget, style="Vertical.TScrollbar", on_scroll=None):
     widget.configure(yscrollcommand=update)
 
 
+class CornerPopup(tk.Toplevel):
+    """Угловое уведомление. При длинном тексте прокручивается только содержимое, кнопки видны всегда."""
+
+    def __init__(self, root, width=310, height=150, compact=False):
+        super().__init__(root)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self._area = theme.work_area(root)
+        self._job = None
+        left, top, right, bottom = self._area
+        k = theme.ui_scale(root)
+        self._margin = round(12 * k)
+        self._pad = 6 if compact else 10
+        inset = 2 * (self._margin + self._pad + 1)
+        self._limit = min(round(width * k), right - left - inset)
+        self._height = min(round(height * k), bottom - top - inset)
+        self.wrap = max(1, self._limit - 20)  # запас под полосу прокрутки
+        panel = ttk.Frame(self, padding=self._pad, relief="solid", borderwidth=1)
+        panel.pack(fill="both", expand=True)
+        self.bar = ttk.Frame(panel)
+        view = ttk.Frame(panel)
+        view.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(view, bd=0, highlightthickness=0, width=1, height=1,
+                                 bg=ttk.Style(self).lookup("TFrame", "background"))
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self.content = ttk.Frame(self._canvas)
+        self._item = self._canvas.create_window(0, 0, anchor="nw", window=self.content)
+        self._scroll = ttk.Scrollbar(view, command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._scroll.set)
+        self.bind("<MouseWheel>", lambda e: self._canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+
+    def later(self, delay, callback):
+        self._job = self.after(delay, callback)
+
+    def destroy(self):
+        if self._job is not None:
+            self.after_cancel(self._job)
+            self._job = None
+        super().destroy()
+
+    def button(self, text, command, primary=False):
+        btn = ttk.Button(self.bar, text=text, command=command, width=0, padding=(8, 4),
+                         style="Accent.TButton" if primary else "TButton")
+        btn.pack(side="left", padx=(5, 0))
+
+    def show(self):
+        # Размеры известны лишь после заполнения заголовка, текста и кнопок.
+        if self.bar.winfo_children():
+            self.bar.pack(side="bottom", anchor="e", before=self._canvas.master, pady=(8, 0))
+        self.update_idletasks()
+        if self.bar.winfo_reqwidth() > self._limit:
+            for btn in self.bar.winfo_children():
+                btn.pack_configure(side="top", fill="x", padx=0, pady=1)
+            self.update_idletasks()
+        self._fit()
+        self.content.bind("<Configure>", self._fit)
+        self.deiconify()
+
+    def _fit(self, _event=None):
+        footer = self.bar.winfo_reqheight() + 8 if self.bar.winfo_manager() else 0
+        height = self.content.winfo_reqheight()
+        visible = max(1, min(height, self._height - footer))
+        scroll = 0
+        if visible < height:
+            self._scroll.pack(side="right", fill="y", before=self._canvas)
+            scroll = self._scroll.winfo_reqwidth()
+        else:
+            self._scroll.pack_forget()
+        width = min(self._limit, max(self.content.winfo_reqwidth() + scroll, self.bar.winfo_reqwidth()))
+        # Естественная ширина нужна, чтобы Tk сообщил о смене надписи,
+        # например «Говорите…» → «Дописываю…», даже при той же высоте.
+        limit = max(1, width - scroll)
+        self._canvas.itemconfigure(self._item, width=limit if self.content.winfo_reqwidth() > limit else 0)
+        self._canvas.configure(scrollregion=(0, 0, width - scroll, height))
+        pad = 2 * (self._pad + 1)
+        width, height = width + pad, visible + footer + pad
+        # Например, после встречи одновременно появляются отложенное уведомление
+        # и вопрос о записи. Не закрывать кнопки уже показанного окна.
+        left, top, right, bottom = self._area
+        for other in self.master.children.values():
+            if other is self:
+                break
+            if not isinstance(other, CornerPopup) or other._area != self._area or not other.winfo_ismapped():
+                continue
+            x, y = other.winfo_rootx(), other.winfo_rooty()
+            if y - top >= height + 2 * self._margin:
+                bottom = min(bottom, y)
+            elif x - left >= width + 2 * self._margin:
+                right = min(right, x)
+        self.geometry(theme.corner_geometry((left, top, right, bottom), width, height, self._margin))
+
+
 def document(parent, pal, on_scroll=None):
     """Общая область чтения для документов и истории переписки."""
     text = tk.Text(parent, width=1, height=1, state="disabled")

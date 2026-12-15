@@ -26,6 +26,9 @@ class Lifecycle(unittest.TestCase):
         a.recorder = a.app_muter = None
         a.rec_by_meeting = a.analysis_running = False
         a._saving_threads, a._stopping_muters, a._deferred_toasts = [], [], []
+        a._short_prompt, a._short_recordings = None, {}
+        a._catchup_tried = set()
+        a._dictation_sessions = {}
         a._ui_calls = queue.Queue()
         for name in ("store", "log", "root", "_enable_dnd", "_restore_dnd", "restore_win_sounds",
                      "refresh_status", "refresh_prompt", "sync_system_theme", "refresh_records", "auto_pause",
@@ -175,16 +178,141 @@ class Lifecycle(unittest.TestCase):
     def test_manual_recording_and_mic_hold_survive_automation(self):
         a = self.a
         a.settings["auto_unmute_mic"] = True
-        rec = a.recorder = mock.Mock(mic_muted=False)
+        rec = a.recorder = app.rec_mod.AudioRecorder(".", auto_unmute_mic=True)
+        rec.stop = mock.Mock()
         a.user_action("manual_start")
         a.toggle_mic_mute(hold=True)
-        rec.mic_muted = rec.muted_speech = True
+        rec.muted_speech = True
         a.check_muted_speech()
-        rec.set_mic_muted.assert_called_once_with(True)
+        self.assertTrue(rec.mic_hold and rec.mic_muted)
         a.user_action("manual_end")
         self.assertIs(a.recorder, rec)
         rec.stop.assert_not_called()
         a.restore_win_sounds.assert_called_once()
+
+    def test_speech_resumes_in_quiet_mode_before_ui_tick_and_is_logged_once(self):
+        a = self.a
+        a.detector.manual_start()
+        a.toast, a._journal_note = mock.Mock(), mock.Mock()
+        rec = a.recorder = app.rec_mod.AudioRecorder(".", auto_unmute_mic=True, clock=lambda: 10.)
+        a.toggle_mic_mute()
+        voice = .004 * np.sin(np.arange(rec.block) * 2 * np.pi * 160 / rec.rate)
+        rec._capture_mic(app.rec_mod.MicDucker(rec.rate), 10.25, voice)
+        self.assertFalse(rec.mic_muted)
+        a.check_muted_speech()
+        a.check_muted_speech()
+        a.toast.assert_not_called()
+        self.assertFalse(a._deferred_toasts or rec.mic_muted)
+        self.assertEqual(a._journal_note.call_count, 2)
+        self.assertEqual(a._journal_note.call_args.args[-1], "auto")
+
+    def test_old_speech_action_cannot_cancel_explicit_mic_hold(self):
+        a = self.a
+        a.toast = mock.Mock()
+        rec = a.recorder = app.rec_mod.AudioRecorder(".", auto_unmute_mic=False)
+        a.toggle_mic_mute()
+        rec.muted_speech = True
+        a.check_muted_speech()
+        self.assertTrue(rec.mic_muted)
+        action = a.toast.call_args.kwargs["action"][1]
+        a.toggle_mic_mute(hold=True)
+        action()
+        self.assertTrue(rec.mic_hold and rec.mic_muted)
+
+    def prepare_recordings(self):
+        a = self.a
+        a.rec_folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        a._record_meta = {}
+        a.auto_transcribe = a.auto_summary = mock.Mock()
+        a.auto_transcribe.get.return_value = True
+        a.transcribe_queue, a._journal_note, a.toast = mock.Mock(), mock.Mock(), mock.Mock()
+        self.enterContext(mock.patch.object(app.tr_mod.LocalWhisper, "available", return_value=(True, "")))
+        self.choice = self.enterContext(mock.patch.object(app, "RecordingChoice", side_effect=lambda *args: mock.Mock()))
+
+    def finished(self, duration, name="20261201_101500", **extra):
+        wav = self.a.rec_folder / (name + ".wav")
+        wav.touch()
+        wav.with_suffix(".json").write_text(json.dumps({"duration_sec": duration}), encoding="utf-8")
+        result = dict(path=wav, duration=duration, errors=[], trimmed=0)
+        self.a._recording_saved({**result, **extra}, "", "Завершена", "auto", None)
+        return wav
+
+    def test_short_recording_waits_even_for_catchup_and_is_kept_only_once(self):
+        self.prepare_recordings()
+        a = self.a
+        wav = self.finished(599.9, trimmed=45)
+        a.catch_up_transcription()
+        a.transcribe_files([wav])
+        a.transcribe_queue.assert_not_called()
+        win = a._short_prompt
+        self.assertEqual(self.choice.call_args.args[1:3], (wav, 599.9))
+        answer = self.choice.call_args.args[3]
+        answer(win, True)
+        answer(win, False)
+        a.catch_up_transcription()
+        a.transcribe_queue.return_value.add.assert_called_once_with(wav)
+        self.assertTrue(wav.exists())
+        self.assertFalse(a._short_recordings)
+        self.assertIsNone(a._short_prompt)
+
+    def test_ten_minutes_is_saved_immediately_and_missing_audio_never_prompts(self):
+        self.prepare_recordings()
+        wav = self.finished(600)
+        self.finished(2, "20261201_120000", no_audio_sources=True)
+        self.choice.assert_not_called()
+        self.a.transcribe_queue.return_value.add.assert_called_once_with(wav)
+
+    def test_expired_recording_choice_keeps_without_user_input(self):
+        win = app.RecordingChoice.__new__(app.RecordingChoice)
+        win.timer, win.later, win.decide = mock.Mock(), mock.Mock(), mock.Mock()
+        win.deadline = 100 + app.KEEP_AFTER_SEC
+        with mock.patch.object(app.time, "monotonic", side_effect=[100., 129.75, 130.]):
+            win._countdown()
+            self.assertIn("30", win.timer.configure.call_args.kwargs["text"])
+            win.later.call_args.args[1]()
+            win.decide.assert_not_called()
+            self.assertEqual(win.later.call_args.args[0], 250)
+            win.later.call_args.args[1]()
+        win.decide.assert_called_once_with(win, True)
+
+    def test_short_recordings_wait_for_quiet_meeting_end_and_each_get_their_own_answer(self):
+        self.prepare_recordings()
+        a = self.a
+        a.detector.manual_start()
+        first = self.finished(64)
+        second = self.finished(50, "20261201_101700")
+        self.choice.assert_not_called()
+        a.user_action("manual_end")
+        win = a._short_prompt
+        answer = self.choice.call_args.args[3]
+        with mock.patch.object(app.support, "recycle_recording") as recycle:
+            answer(win, False)
+            fn, args = a._ui_calls.get(timeout=3)
+            fn(*args)
+            recycle.assert_called_once_with(first)
+            answer(win, True)
+            a.transcribe_queue.assert_not_called()
+            self.assertEqual(self.choice.call_count, 2)
+            self.choice.call_args.args[3](a._short_prompt, True)
+        a.transcribe_queue.return_value.add.assert_called_once_with(second)
+        self.assertFalse(a._short_recordings)
+
+    def test_failed_dialog_keeps_recording_and_failed_recycle_reports_error(self):
+        self.prepare_recordings()
+        a = self.a
+        with mock.patch.object(app.support, "recycle_recording", side_effect=PermissionError("занято")):
+            wav = self.finished(30)
+            self.choice.call_args.args[3](a._short_prompt, False)
+            fn, args = a._ui_calls.get(timeout=3)
+            fn(*args)
+        self.assertTrue(wav.exists())
+        a.toast.assert_called_once()
+        a.catch_up_transcription()
+        a.transcribe_queue.assert_not_called()
+        self.choice.side_effect = app.tk.TclError("окно недоступно")
+        saved = self.finished(31, "20261201_101600")
+        a.transcribe_queue.return_value.add.assert_called_once_with(saved)
+        self.assertFalse(a._short_recordings)
 
     def test_quiet_meeting_does_not_queue_stale_record_action(self):
         a = self.a

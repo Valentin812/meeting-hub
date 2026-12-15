@@ -196,7 +196,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self._source_controls = {}
         self._mic_on, self._sys_on, self._rec_private = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar()
         ttk.Label(self._sources, text="В записи:", style="Muted.TLabel").pack(side="left")
-        for name, label, variable, cmd in (("mic", "Микрофон", self._mic_on, self.toggle_mic_mute),
+        for name, label, variable, cmd in (("mic", "Микрофон", self._mic_on,
+                                            lambda: self.toggle_mic_mute(muted=not self._mic_on.get())),
                                             ("system", "Звук ПК", self._sys_on, self.toggle_system_mute)):
             control = ttk.Checkbutton(self._sources, text=label, variable=variable, command=cmd, compound="right")
             control.pack(side="left", padx=(12, 0))
@@ -610,6 +611,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self._show_records(items, "", None)
 
     def _show_records(self, items, query, hits):
+        if self._short_recordings:
+            items = [it for it in items if it["path"] not in self._short_recordings]
         rows = []
         words = self.privacy_words()
         queued = {w for w, _ in self.summary_jobs}
@@ -1663,12 +1666,23 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             sub = self.last_event_text or ""
             if self.detector.in_meeting and getattr(self.detector, "active_reason", ""):
                 sub = " · ".join(filter(None, (self.detector.active_reason, sub)))
+            paused = self.recorder is not None and self.recorder.mic_muted
+            if paused:
+                if self.recorder.mic_hold:
+                    sub = "Микрофон выключен до ручного включения."
+                elif self.recorder.auto_unmute_mic:
+                    sub = "Микрофон на паузе. Запись голоса возобновится при речи."
+                elif self._muted_speech_asked:
+                    sub = "Слышна речь. Включите «Микрофон», чтобы записать свой голос."
+                else:
+                    sub = "Микрофон выключен. Ваш голос не записывается."
             levels = self._update_levels()
             if levels:
                 sub = levels + ("   ·   " + sub if sub else "")
             if sub:
-                if self.substatus.cget("text") != sub:
-                    self.substatus.config(text=sub)
+                style = "Warning.Small.TLabel" if paused else "Small.TLabel"
+                if self.substatus.cget("text") != sub or self.substatus.cget("style") != style:
+                    self.substatus.config(text=sub, style=style)
                 pad = 3 if self.recorder is not None else 0
                 if not self.substatus.winfo_manager() or self._substatus_pad != pad:
                     self._substatus_pad = pad
@@ -1843,7 +1857,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         hint(p, "Поставьте курсор в поле, нажмите сочетание и дождитесь «Говорите». Нажмите ещё раз, чтобы закончить. "
                 "Пока видно «Дописываю…», оставьте курсор на месте. Для обработки ИИ снимите галочку выше. "
                 "Если ввод прервался, выберите "
-                "«Скопировать последнюю диктовку» в меню значка у часов.")
+                "«Скопировать диктовку» в меню значка у часов.")
         d_warm = tk.BooleanVar(value=bool(s.get("dictation_prewarm")))
         ttk.Checkbutton(p, text="Держать модель в памяти для быстрого старта диктовки",
                         variable=d_warm).pack(anchor="w", padx=(28, 0))
@@ -1881,11 +1895,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         ttk.Checkbutton(p, text="Приглушать микрофон в паузах между фразами", variable=soften_mic).pack(anchor="w")
         hint(p, "Дыхание и фон в записи станут тише. Когда вы заговорите или снова включите микрофон "
                 "в записи, громкость вернётся. Собеседники слышат вас как обычно.")
-        a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", False)))
-        ttk.Checkbutton(p, text="Включать микрофон в записи при громком звуке", variable=a_mic).pack(
-            anchor="w")
-        hint(p, "Срабатывает и на шум. Чтобы микрофон оставался выключенным независимо от этой настройки, "
-                "в меню значка у часов выберите «Выключить микрофон в записи до ручного включения».")
+        a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", True)))
+        ttk.Checkbutton(p, text="Возобновлять запись микрофона при речи", variable=a_mic).pack(anchor="w")
+        hint(p, "После паузы запись вернётся с начала фразы. Может сработать и на чужой голос рядом. "
+                "Чтобы запретить автовключение, в меню у часов выберите «Выключить до ручного включения».")
         q_meet = tk.BooleanVar(value=bool(s.get("quiet_during_meeting", True)))
         ttk.Checkbutton(p, text="Во время встречи не показывать всплывающие окна и уведомления", variable=q_meet).pack(
             anchor="w")
@@ -2172,6 +2185,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             self.save_settings()
             if self.recorder is not None:
                 self.recorder.soften_mic = s["soften_mic"]
+                self.recorder.set_auto_unmute(s["auto_unmute_mic"])
             if old_privacy != (self.privacy_words(), self.cloud_chat_on()):
                 self._shown = None
                 self.refresh_records()

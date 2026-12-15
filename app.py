@@ -48,17 +48,20 @@ import appmute
 import google_calendar
 import tray as tray_mod
 import theme
-from ui_main import MainWindow
+import widgets
+from ui_main import MainWindow, clock, dur_text
 from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_PATTERNS, STATE_LABELS, BROWSERS, MEETING_APPS,
                               IDLE, ASKING, COUNTDOWN, IN_MEETING, ENDING,
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.22"
+APP_VERSION = "7.45.23"
 
 import support
 from support import app_dir, data_dir
 TICK_MS = 1000
+SHORT_RECORDING_SEC = 10 * 60
+KEEP_AFTER_SEC = 30
 
 WHO = {"auto": "Автоматика", "user": "Пользователь", "legacy": "v4.9 (архив)"}
 USER_LABELS = {"correct": "Верно", "wrong": "Ошибка", "": ""}
@@ -78,43 +81,34 @@ def setup_logging(folder):
     return logger
 
 
-class MeetingPrompt(tk.Toplevel):
+class MeetingPrompt(widgets.CornerPopup):
     """Небольшое окно поверх всех окон: отсчёт, вопрос «это встреча?», вопрос о завершении."""
 
     def __init__(self, app, kind):
-        super().__init__(app.root)
+        super().__init__(app.root, width=324, height=314)
         self.app = app
         self.kind = kind
-        self.title("Meeting Hub")
-        self.resizable(False, False)
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
         self.protocol("WM_DELETE_WINDOW", self.on_close)
-        box = ttk.Frame(self, padding=14)
-        box.pack(fill="both", expand=True)
-        self.head = ttk.Label(box, font=("Segoe UI", 11, "bold"))
-        self.head.pack(anchor="w")
-        self.body = ttk.Label(box, wraplength=400, justify="left")
-        self.body.pack(anchor="w", pady=(4, 8))
-        if kind == ASKING:
-            self._build_learning(box)
-        bar = ttk.Frame(box)
-        bar.pack(fill="x", pady=(6, 0))
+        self.bind("<Escape>", lambda _e: self.on_close())
+        header = ttk.Frame(self.content)
+        header.pack(fill="x")
+        close = ttk.Button(header, text="×", command=self.on_close, width=2, padding=1)
+        close.pack(side="right", anchor="n", padx=(8, 0))
+        self.head = ttk.Label(header, font=(theme.FONT, 11, "bold"),
+                              wraplength=max(1, self.wrap - close.winfo_reqwidth() - 8))
+        self.head.pack(side="left")
+        self.body = ttk.Label(self.content, wraplength=self.wrap, justify="left", style="Muted.TLabel")
+        self.body.pack(anchor="w", pady=(3, 0))
         if kind == COUNTDOWN:
-            ttk.Button(bar, text="Отмена", command=lambda: app.user_action("cancel_countdown")).pack(side="left")
-            ttk.Button(bar, text="Начать сейчас", command=lambda: app.user_action("start_now")).pack(side="left", padx=6)
+            self.button("Отмена", lambda: app.user_action("cancel_countdown"))
+            self.button("Начать сейчас", lambda: app.user_action("start_now"), primary=True)
         elif kind == ASKING:
-            ttk.Button(bar, text="Да, это встреча", command=self.answer_yes).pack(side="left")
-            ttk.Button(bar, text="Нет", command=self.answer_no).pack(side="left", padx=6)
+            self._build_learning(self.content)
+            self.button("Нет", self.answer_no)
+            self.button("Да, это встреча", self.answer_yes, primary=True)
         elif kind == ENDING:
-            ttk.Button(bar, text="Нет, встреча идёт", command=lambda: app.user_action("keep_meeting")).pack(side="left")
-            ttk.Button(bar, text="Завершить сейчас", command=lambda: app.user_action("end_now")).pack(side="left", padx=6)
-        self.update_idletasks()
-        x = self.winfo_screenwidth() - self.winfo_reqwidth() - 24
-        y = self.winfo_screenheight() - self.winfo_reqheight() - 90
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.button("Встреча идёт", lambda: app.user_action("keep_meeting"))
+            self.button("Завершить", lambda: app.user_action("end_now"), primary=True)
 
     def destroy(self):
         super().destroy()
@@ -135,20 +129,26 @@ class MeetingPrompt(tk.Toplevel):
             elif self.app.last_obs is not None:
                 titles = [t for t, p in self.app.last_obs.windows if (p or "").lower() == cand.app]
         titles = [strip_browser_suffix(t) for t in titles if t.strip()][:20]
-        learn = ttk.LabelFrame(box, text="Запомнить, чтобы в следующий раз включаться самостоятельно", padding=8)
-        learn.pack(fill="x")
-        ttk.Checkbutton(learn, text="Запомнить окно встречи", variable=self.remember).pack(anchor="w")
-        ttk.Label(learn, text="Окно встречи:").pack(anchor="w", pady=(6, 0))
-        combo = ttk.Combobox(learn, values=titles, width=52, state="readonly" if titles else "normal")
-        combo.pack(fill="x")
-        ttk.Label(learn, text="Шаблон заголовка (без кода комнаты):").pack(anchor="w", pady=(6, 0))
-        ttk.Entry(learn, textvariable=self.pattern, width=54).pack(fill="x")
-        ttk.Checkbutton(learn, text="При ответе «Нет» запомнить только выбранное окно",
-                        variable=self.forget).pack(anchor="w", pady=(6, 0))
+        combo = ttk.Combobox(box, values=titles, width=24, height=5, state="readonly" if titles else "normal")
+        combo.pack(fill="x", pady=(6, 4))
+        details = ttk.Frame(box)
+        ttk.Label(details, text="Шаблон без кода комнаты", style="Small.TLabel").pack(anchor="w")
+        ttk.Entry(details, textvariable=self.pattern, width=16).pack(fill="x")
+
+        def show_pattern():
+            if self.remember.get():
+                details.pack(fill="x", after=remember, pady=(0, 3))
+            else:
+                details.pack_forget()
+
+        remember = ttk.Checkbutton(box, text="Запомнить окно встречи", variable=self.remember, command=show_pattern)
+        remember.pack(anchor="w")
+        ttk.Checkbutton(box, text="Игнорировать при «Нет»", variable=self.forget).pack(anchor="w")
 
         def pick(_event=None):
             self.pattern.set(suggest_pattern(combo.get()))
             self.remember.set(True)
+            show_pattern()
         combo.bind("<<ComboboxSelected>>", pick)
         self.learning_window = combo
         if titles:
@@ -176,6 +176,8 @@ class MeetingPrompt(tk.Toplevel):
     def set_text(self, head, body):
         self.head.config(text=head)
         self.body.config(text=body)
+        if self.state() == "withdrawn":
+            self.show()
 
     def on_close(self):
         # Закрытие окна — «не сейчас», а не «никогда».
@@ -185,6 +187,39 @@ class MeetingPrompt(tk.Toplevel):
             self.app.user_action(*action)
         else:
             self.destroy()
+
+
+class RecordingChoice(widgets.CornerPopup):
+    """Файл уже на диске. Только явное «Удалить» отменяет сохранение."""
+
+    def __init__(self, root, wav, duration, decide):
+        super().__init__(root)
+        self.decide = decide
+        self.protocol("WM_DELETE_WINDOW", self.keep)
+        self.bind("<Escape>", lambda _e: self.keep())
+        ttk.Label(self.content, text="Оставить запись?", font=(theme.FONT, 11, "bold")).pack(anchor="w")
+        seconds = max(1, int(duration))
+        length = f"{seconds // 60} мин {seconds % 60:02d} с" if seconds >= 60 else f"{seconds} с"
+        info = f"Начало в {clock(wav.stem)}  ·  {length}"
+        ttk.Label(self.content, text=info, wraplength=self.wrap).pack(anchor="w", pady=(3, 0))
+        self.timer = ttk.Label(self.content, style="Small.TLabel", wraplength=self.wrap)
+        self.timer.pack(anchor="w")
+        self.button("Удалить", lambda: self.decide(self, False))
+        self.button("Оставить", self.keep, primary=True)
+        self.deadline = time.monotonic() + KEEP_AFTER_SEC
+        self._countdown()
+        self.show()
+
+    def keep(self):
+        self.decide(self, True)
+
+    def _countdown(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            self.keep()
+        else:
+            self.timer.configure(text=f"Автосохранение через {int(left + .999)} с")
+            self.later(min(1000, max(1, round(left * 1000))), self._countdown)
 
 
 class FirstRunWizard(tk.Toplevel):
@@ -383,6 +418,9 @@ class App(MainWindow):
         self.rec_by_meeting = False
         self.rec_errors_seen = set()
         self._saving_threads = []
+        self._catchup_tried = set()
+        self._short_recordings = {}
+        self._short_prompt = None
         self._ui_calls = queue.Queue()   # результаты фоновых потоков выполняются в потоке интерфейса
         self._ui_job = None
         self._closing = False
@@ -569,14 +607,12 @@ class App(MainWindow):
         cand = self.detector.candidate
         what = cand.describe() if cand else ""
         if kind == COUNTDOWN:
-            self.prompt.set_text(f"Обнаружена встреча: {cand.label if cand else ''}",
-                                 f"{what}.\nРежим встречи{' и запись звука' if self.record_meetings.get() else ''} "
-                                 f"включится через {left} с. Локальный ИИ будет приостановлен.")
+            action = "Начну запись" if self.record_meetings.get() else "Включу режим встречи"
+            self.prompt.set_text(f"Обнаружена встреча: {cand.label if cand else ''}", f"{action} через {left} с.")
         elif kind == ASKING:
             self.prompt.set_text("Это встреча?", f"{what}.\nВопрос закроется через {left} с.")
         elif kind == ENDING:
-            self.prompt.set_text("Встреча закончилась?",
-                                 f"Окно встречи закрыто и микрофон свободен.\nЗавершу режим встречи через {left} с.")
+            self.prompt.set_text("Встреча закончилась?", f"Окно закрыто. Завершу встречу через {left} с.")
 
     def load_settings(self):
         try:
@@ -1052,18 +1088,19 @@ class App(MainWindow):
             if getattr(self, "_catchup_job", None) is not None:
                 self.root.after_cancel(self._catchup_job)
             self._catchup_job = self.root.after(15 * 60 * 1000, self.catch_up_transcription)
-            if not self.auto_transcribe.get() or self.recorder is not None or self.detector.blocks_analysis:
+            if (not self.auto_transcribe.get() or self.recorder is not None or self._saving_threads
+                    or self.detector.blocks_analysis):
                 return
             if not tr_mod.LocalWhisper.available()[0]:
                 return
-            tried = self.__dict__.setdefault("_catchup_tried", set())
+            tried = self._catchup_tried
             limit = time.time() - self.CATCH_UP_DAYS * 86400
             items = rec_mod.list_recordings(self.rec_folder, meta_cache=self._record_meta)
             todo, summaries = [], []
             auto_summary = self.auto_summary.get()
             for it in items:
                 p = it["path"]
-                if str(p) in tried:
+                if str(p) in tried or p in self._short_recordings:
                     continue
                 if it["has_transcript"]:                   # расшифровка есть, итогов нет — тоже догоняем
                     if it["has_summary"] or not auto_summary:
@@ -1102,6 +1139,9 @@ class App(MainWindow):
             self.log.exception("Догоняющая расшифровка")
 
     def transcribe_files(self, paths, force=False):
+        paths = [p for p in paths if Path(p) not in self._short_recordings]
+        if not paths:
+            return
         ok, why = tr_mod.LocalWhisper.available()
         if not ok:
             messagebox.showerror("Расшифровка", why, parent=self.root)
@@ -1459,32 +1499,25 @@ class App(MainWindow):
                 queue.append((text, path, seconds, action))
             return None
         try:
-            win = tk.Toplevel(self.root)
-            win.overrideredirect(True)
-            win.attributes("-topmost", True)
-            frame = ttk.Frame(win, padding=8 if compact else 12, relief="solid")
-            frame.pack()
+            win = widgets.CornerPopup(self.root, width=190 if compact else 300, compact=compact)
+            frame = win.content
             # Первый поиск шрифта для эмодзи на Windows может задержать «Говорите» на секунду.
             if compact and text.startswith("🎙 ") and self._tools.get("mic"):
                 text = text.removeprefix("🎙 ")
                 win.mic_icon = self._tools["mic"]
                 ttk.Label(frame, image=win.mic_icon).pack(side="left")
-            win.label = ttk.Label(frame, text=text, font=("Segoe UI", 9 if compact else 10, "bold"),
-                                  wraplength=200 if compact else 320)
+            win.label = ttk.Label(frame, text=text, font=(theme.FONT, 9, "bold" if compact else "normal"),
+                                  wraplength=win.wrap, justify="left")
             win.label.pack(anchor="w")
             if not compact:
-                row = ttk.Frame(frame); row.pack(anchor="e", pady=(8, 0))
+                win.bind("<Escape>", lambda _e: win.destroy())
+                win.button("Закрыть", win.destroy)
                 if path is not None:
-                    ttk.Button(row, text="Открыть", command=lambda: (self.open_path(path), win.destroy())).pack(side="left")
+                    win.button("Открыть", lambda: (self.open_path(path), win.destroy()), primary=action is None)
                 if action is not None:
-                    ttk.Button(row, text=action[0], style="Accent.TButton",
-                               command=lambda: (action[1](), win.destroy())).pack(side="left")
-                ttk.Button(row, text="Закрыть", command=win.destroy).pack(side="left", padx=(6, 0))
-            win.update_idletasks()
-            x = win.winfo_screenwidth() - win.winfo_width() - 24
-            y = win.winfo_screenheight() - win.winfo_height() - 72
-            win.geometry(f"+{x}+{y}")
-            win.after(seconds * 1000, lambda: win.winfo_exists() and win.destroy())
+                    win.button(action[0], lambda: (action[1](), win.destroy()), primary=True)
+            win.show()
+            win.later(seconds * 1000, win.destroy)
             return win
         except tk.TclError:
             return None
@@ -1666,16 +1699,11 @@ class App(MainWindow):
     def update_toast(self, found):
         version, asset, page = found
         try:
-            win = self._update_toast = tk.Toplevel(self.root)
-            win.overrideredirect(True)
-            win.attributes("-topmost", True)
-            frame = ttk.Frame(win, padding=14, relief="solid")
-            frame.pack()
-            ttk.Label(frame, text=f"Вышла новая версия {version}", font=(theme.FONT, 11, "bold")).pack(anchor="w")
-            ttk.Label(frame, text=f"У вас {APP_VERSION}. Обновление ставится за минуту, записи и настройки "
-                      "сохраняются.", style="Muted.TLabel", wraplength=340, justify="left").pack(anchor="w",
-                                                                                                pady=(4, 0))
-            row = ttk.Frame(frame); row.pack(anchor="e", pady=(10, 0))
+            win = self._update_toast = widgets.CornerPopup(self.root, width=324, height=176)
+            ttk.Label(win.content, text=f"Доступна версия {version}", font=(theme.FONT, 11, "bold"),
+                      wraplength=win.wrap).pack(anchor="w")
+            ttk.Label(win.content, text=f"Сейчас {APP_VERSION}. Записи и настройки сохранятся.",
+                      style="Muted.TLabel", wraplength=win.wrap, justify="left").pack(anchor="w", pady=(4, 0))
 
             def close():
                 self._update_toast = None
@@ -1698,12 +1726,12 @@ class App(MainWindow):
                 self.save_settings()
                 self.hide_update_button()
                 close()
-            ttk.Button(row, text="Пропустить версию", command=skip).pack(side="left")
-            ttk.Button(row, text="Позже", command=later).pack(side="left", padx=6)
-            ttk.Button(row, text="Обновить сейчас", style="Accent.TButton", command=now).pack(side="left")
-            win.update_idletasks()
-            win.geometry(f"+{win.winfo_screenwidth() - win.winfo_width() - 24}+"
-                         f"{win.winfo_screenheight() - win.winfo_height() - 72}")
+            win.bind("<Escape>", lambda _e: close())
+            win.protocol("WM_DELETE_WINDOW", close)
+            win.button("Пропустить", skip)
+            win.button("Позже", later)
+            win.button("Обновить", now, primary=True)
+            win.show()
         except tk.TclError:
             self._update_toast = None
 
@@ -1807,19 +1835,25 @@ class App(MainWindow):
         else:
             self.start_recording("Пользователь начал запись", "user", by_meeting=self.detector.in_meeting)
 
-    def toggle_mic_mute(self, hold=False):
+    def toggle_mic_mute(self, hold=False, muted=None):
         """Выключить/включить свой голос в записи (участники вас слышат как обычно)."""
         rec = self.recorder
         if rec is None:
             return
-        rec.set_mic_muted(hold or not rec.mic_muted)
-        self._mic_on_hold = hold
+        if muted is None:
+            muted = not rec.mic_muted
+        elif muted == rec.mic_muted and not hold:
+            self.refresh_status()
+            return
+        rec.set_mic_muted(hold or muted, hold=hold)
         self._muted_speech_asked = False
-        self._journal_note("Микрофон в записи " + ("выключен" if rec.mic_muted else "включён"),
-                           "Ваш голос не записывается" if rec.mic_muted else "Ваш голос снова записывается",
-                           "user")
-        self.last_event_text = ("Ваш микрофон в записи выключен." if rec.mic_muted
-                                else "Ваш микрофон в записи включён.")
+        if rec.mic_muted:
+            reason = "До начала речи" if rec.auto_unmute_mic and not hold else "До ручного включения"
+            self._journal_note("Микрофон в записи выключен", reason, "user")
+            self.last_event_text = ""
+        else:
+            self.last_event_text = "Ваш голос снова записывается."
+            self._journal_note("Микрофон в записи включён", self.last_event_text, "user")
         self.refresh_status()
 
     def toggle_recording_confidential(self):
@@ -1835,30 +1869,26 @@ class App(MainWindow):
         self.refresh_status()
 
     def check_muted_speech(self):
-        """Микрофон в записи выключен, а вы заговорили (скорее всего, включили микрофон во встрече) —
-        включаем его и в записи, чтобы ваш голос не потерялся. Можно отключить в настройках."""
+        """Рекордер уже принял решение. Здесь только журнал и уведомление, без повторного переключения."""
         rec = self.recorder
-        if rec is None or not rec.mic_muted or not getattr(rec, "muted_speech", False):
+        if rec is None or not rec.muted_speech or rec.mic_hold:
             return
         rec.muted_speech = False
-        if getattr(self, "_mic_on_hold", False):
-            return
         quiet = self._quiet_enabled() and self.detector.in_meeting
-        if self.settings.get("auto_unmute_mic", False):
-            self.toggle_mic_mute()
-            self._journal_note("Микрофон в записи включён сам", "Вы заговорили, а микрофон в записи был выключен",
-                               "auto")
+        if not rec.mic_muted:
+            self.last_event_text = "Слышна речь. Микрофон снова записывает."
+            self._journal_note("Микрофон в записи включён автоматически", "Обнаружена речь", "auto")
             if not quiet:
-                self.toast("Звук в микрофоне — ваш микрофон в записи снова включён.", seconds=12,
+                self.toast(self.last_event_text, seconds=12,
                            action=("Выключить снова", lambda: self.recorder is rec
                                    and not rec.mic_muted and self.toggle_mic_mute(hold=True)))
         elif not getattr(self, "_muted_speech_asked", False):
             self._muted_speech_asked = True
-            self.last_event_text = "Есть звук, но ваш микрофон в записи выключен."
+            self.last_event_text = "Слышна речь, но микрофон в записи выключен."
             if not quiet:
                 self.toast(self.last_event_text, seconds=20,
-                           action=("Включить", lambda: self.recorder is rec and rec.mic_muted
-                                   and self.toggle_mic_mute()))
+                           action=("Включить", lambda: self.recorder is rec and rec.mic_muted and not rec.mic_hold
+                                   and self.toggle_mic_mute(muted=False)))
 
     def toggle_system_mute(self):
         """Не писать звук компьютера (собеседники и системные звуки) / снова писать."""
@@ -1905,7 +1935,8 @@ class App(MainWindow):
         meta = {"meeting": (cand.label or cand.app) if cand and cand.kind != "manual" else "",
                 "window": strip_browser_suffix(cand.title) if cand and cand.title else "",
                 "started_by": WHO.get(initiator, initiator), "app_version": APP_VERSION}
-        rec = rec_mod.AudioRecorder(self.rec_folder, soften_mic=self.settings.get("soften_mic", True))
+        rec = rec_mod.AudioRecorder(self.rec_folder, soften_mic=self.settings.get("soften_mic", True),
+                                    auto_unmute_mic=self.settings.get("auto_unmute_mic", True))
         try:
             rec.start(meta)
         except Exception as e:
@@ -1915,7 +1946,7 @@ class App(MainWindow):
             self.refresh_status()
             return
         self.recorder = rec
-        self._mic_on_hold = self._muted_speech_asked = False
+        self._muted_speech_asked = False
         self._sync_google_calendar_title(self.rec_folder / (rec.stem + ".wav"))
         self.rec_by_meeting = by_meeting
         self.rec_errors_seen = set()
@@ -2029,10 +2060,13 @@ class App(MainWindow):
         """Встреча идёт — системные уведомления выключены, свои отложены. Встреча кончилась — всё вернуть."""
         if self._quiet_enabled() and self.detector.in_meeting:
             self._close_dictation_toast()
+            if self._short_prompt is not None:
+                self._short_prompt.keep()
             self._enable_dnd()
             return
         self._restore_dnd()
         self._flush_deferred_toasts()
+        self._ask_short_recording()
 
     def _enable_dnd(self):
         backup = getattr(self, "toasts_backup", None)
@@ -2125,14 +2159,72 @@ class App(MainWindow):
             if result.get("no_audio_sources"):
                 self.last_event_text = "Запись без звука: микрофон и звук компьютера недоступны."
                 self._journal_note("Запись без звука", note, initiator, file=result["path"].name)
+            elif 0 < result["duration"] < SHORT_RECORDING_SEC:
+                # WAV уже сохранён на случай закрытия программы. До ответа не отдаём
+                # запись в обработку, в том числе через догоняющую расшифровку.
+                self._short_recordings[result["path"]] = (result, note, initiator)
+                self.last_event_text = "Короткая запись: " + dur_text(result["duration"])
+                self._ask_short_recording()
             else:
-                status = "Запись сохранена с пропусками" if result["errors"] else "Запись сохранена"
-                self.last_event_text = status + ": " + result["path"].name
-                self._journal_note(status, note, initiator, file=result["path"].name)
-                if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
-                    q = self.transcribe_queue()
-                    q.set_paused(self._pause_transcription())
-                    q.add(result["path"])
+                self._keep_recording(result, note, initiator)
+        self.refresh_records()
+        self.refresh_status()
+
+    def _keep_recording(self, result, note, initiator):
+        wav = result["path"]
+        status = "Запись сохранена с пропусками" if result["errors"] else "Запись сохранена"
+        self.last_event_text = status + ": " + wav.name
+        self._journal_note(status, note, initiator, file=wav.name)
+        if self.auto_transcribe.get() and tr_mod.LocalWhisper.available()[0]:
+            q = self.transcribe_queue()
+            q.set_paused(self._pause_transcription())
+            q.add(wav)
+            self._catchup_tried.add(str(wav))
+
+    def _ask_short_recording(self):
+        if self._short_prompt is not None or (self._quiet_enabled() and self.detector.in_meeting):
+            return
+        for wav, pending in list(self._short_recordings.items()):
+            if pending is None:  # перенос в корзину уже запущен
+                continue
+            try:
+                self._short_prompt = RecordingChoice(self.root, wav, pending[0]["duration"],
+                                                     lambda win, keep: self._decide_recording(win, wav, keep))
+                return
+            except tk.TclError:
+                self.log.exception("Не удалось показать вопрос о короткой записи")
+                self._keep_recording(*self._short_recordings.pop(wav))
+
+    def _decide_recording(self, win, wav, keep):
+        if win is not self._short_prompt:
+            return
+        self._short_prompt = None
+        win.destroy()
+        if keep:
+            self._keep_recording(*self._short_recordings.pop(wav))
+        else:
+            self._short_recordings[wav] = None
+            # Даже если файл занят и корзина недоступна, пользователь отменил обработку.
+            self._catchup_tried.add(str(wav))
+
+            def remove():
+                try:
+                    support.recycle_recording(wav)
+                    error = ""
+                except Exception as e:
+                    error = str(e)
+                self._ui_calls.put((self._recording_removed, (wav, error)))
+            threading.Thread(target=remove, name="recycle-recording").start()
+        self.refresh_records()
+        self.refresh_status()
+        self._ask_short_recording()
+
+    def _recording_removed(self, wav, error):
+        self._short_recordings.pop(wav, None)
+        self.last_event_text = ("Не удалось переместить запись в корзину" if error else "Запись в корзине") + ": " + wav.name
+        self._journal_note(self.last_event_text, error or "Короткая запись", "user")
+        if error:
+            self.toast(self.last_event_text)
         self.refresh_records()
         self.refresh_status()
 
@@ -2561,15 +2653,27 @@ class App(MainWindow):
         except tk.TclError:
             pass
 
+    def _tray_settings(self):
+        self.show_window()
+        self.open_settings_dialog()
+
+    def _tray_dictation(self):
+        hotkey = self.settings.get("dictation_hotkey") or dictation.DEFAULT_HOTKEY
+        return (getattr(self, "dictation_cap", None) is not None, bool(self._last_dictation),
+                hotkey if getattr(self, "hotkey", None) else "")
+
     def start_tray(self):
         if not tray_mod.available():
             return
         put = self._ui_calls.put
         try:
             self.tray = tray_mod.Tray(on_open=lambda: put((self.show_window, ())),
+                                      on_settings=lambda: put((self._tray_settings, ())),
                                       on_record=lambda: put((self.toggle_recording_button, ())),
                                       on_quit=lambda: put((self.quit_app, ())),
-                                      on_mute=lambda: put((self.toggle_mic_mute, ())),
+                                      on_mute=lambda muted: put((self.toggle_mic_mute, (False, muted))),
+                                      auto_mic=lambda: bool(self.recorder and self.recorder.auto_unmute_mic
+                                                            and not self.recorder.mic_hold),
                                       on_hold_mic=lambda: put((self.toggle_mic_mute, (True,))),
                                       on_restore=lambda: put((self.restore_all_sounds, ())),
                                       in_meeting=lambda: self.detector.in_meeting,
@@ -2579,6 +2683,7 @@ class App(MainWindow):
                                       on_confidential=lambda: put((self.toggle_recording_confidential, ())),
                                       is_confidential=lambda: bool(self.recorder and self.recorder.confidential),
                                       on_dictate=lambda: put((self.toggle_dictation, ())),
+                                      dictation_state=self._tray_dictation,
                                       on_copy_dictation=lambda: put((self.copy_dictation, ())),
                                       on_sounds=(lambda: put((self.toggle_win_sounds, ())))
                                       if winsounds.supported() else None,

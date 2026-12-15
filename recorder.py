@@ -33,8 +33,8 @@ SOURCES = ("mic", "system")
 SOURCE_LABELS = {"mic": "микрофон", "system": "звук компьютера"}
 MIN_FREE_BYTES = 300 * 1024 * 1024
 GAP_TOLERANCE_SEC = 0.3
-MUTED_SPEECH_RMS = 0.02      # громкость речи в микрофоне (шкала −1…1); тише — шум, клавиатура
-MUTED_SPEECH_SEC = 1.5       # столько речи (с затуханием) при выключенном микрофоне — «вы заговорили»
+MIC_PREROLL_SEC = 0.4        # начало слова до обнаружения голоса, только в ОЗУ при паузе до речи
+MUTED_SPEECH_SEC = 0.1       # две гласные части по 50 мс; одиночного всплеска недостаточно
 MAX_GAP_SEC = 12 * 3600
 
 
@@ -484,7 +484,7 @@ class MicDucker:
         self.buffered = self.hold = 0
         self.gain = 1.0
 
-    def _voiced(self, samples):
+    def voiced(self, samples, *, strict=False):
         # У гласных есть повторяющийся период, у дыхания — обычно нет, даже
         # когда оно громкое. Короткие окна нужны и для тихой, быстрой речи.
         n = max(1, self.rate // 20)
@@ -499,8 +499,13 @@ class MicDucker:
                 continue
             # У низкого гула от выдоха корреляция медленно убывает, у голоса
             # после провала снова вырастает почти до исходной. Громкий звук бережём.
-            if corr[0] > len(x) * 0.12 ** 2:
+            if not strict and corr[0] > len(x) * 0.12 ** 2:
                 return True
+            if strict:
+                # У высокого писка повтор начинается раньше голосового диапазона.
+                dip = corr[:first].argmin()
+                if corr[dip] < 0 and corr[dip:first].max() > .9 * corr[0]:
+                    continue
             period = first + peaks.argmax()
             if corr[:period].min() < 0.15 * corr[0] and corr[period] > 0.75 * corr[first // 4]:
                 return True
@@ -524,7 +529,7 @@ class MicDucker:
     def feed(self, t, block, opened=False):
         self.pending.append((t, block))
         self.buffered += len(block)
-        if opened or self._voiced(block):
+        if opened or self.voiced(block):
             self.hold = len(block) + int(0.22 * self.rate)
         active = self.hold > 0
         self.hold = max(0, self.hold - len(block))
@@ -539,7 +544,8 @@ class MicDucker:
 
 
 class AudioRecorder:
-    def __init__(self, folder, backend=None, clock=time.time, rate=RATE, block_sec=BLOCK_SEC, *, soften_mic=True):
+    def __init__(self, folder, backend=None, clock=time.time, rate=RATE, block_sec=BLOCK_SEC, *,
+                 soften_mic=True, auto_unmute_mic=False):
         self.folder = Path(folder)
         self.backend = backend
         self.clock = clock
@@ -548,6 +554,12 @@ class AudioRecorder:
         self.running = False
         self.mic_muted = False          # «выключить мой голос в записи»: пока включено, дорожка микрофона тихая
         self.soften_mic = soften_mic
+        self.auto_unmute_mic = auto_unmute_mic
+        self.mic_hold = False
+        self._mic_lock = threading.Lock()
+        self._mic_pending = []
+        self._muted_talk = 0
+        self._mic_boundary = None
         self._mic_opened = False
         self.system_muted = False       # «не писать звук компьютера»: дорожка собеседников и системных звуков тихая
         self.muted_sec = {"mic": 0.0, "system": 0.0}
@@ -618,11 +630,12 @@ class AudioRecorder:
             self._capture.append(th)
         return self.stem
 
-    def _set_muted(self, name, value):
+    def _set_muted(self, name, value, now=None):
         value = bool(value)
         if value == getattr(self, name + "_muted"):
             return
-        now = self.clock()
+        if now is None:
+            now = self.clock()
         if value:
             self._muted_since[name] = now
         elif self._muted_since[name] is not None:
@@ -630,26 +643,116 @@ class AudioRecorder:
             self._muted_since[name] = None
         setattr(self, name + "_muted", value)
 
-    def set_mic_muted(self, value):
-        """Микрофон в записи: True — вместо вашего голоса тишина (участники вас слышат как обычно)."""
-        self._mic_opened = self.mic_muted and not value
-        self._set_muted("mic", value)
-        self._muted_talk = 0.0
-        self.muted_speech = False
+    def _discard_mic_pause(self):
+        # При ручном включении, смене режима, обрыве источника и остановке
+        # отложенный звук не должен попасть ни в WAV, ни во временную дорожку.
+        for t, block in self._mic_pending:
+            self._queue.put(("mic", t, np.zeros_like(block)))
+        self._mic_pending.clear()
+        self._muted_talk = 0
 
-    def _watch_muted_speech(self, block):
-        """Микрофон в записи выключен, а вы говорите (например, включили микрофон во встрече) —
-        поднимаем флаг muted_speech; программа сама включит микрофон в записи."""
-        x = np.asarray(block, dtype=np.float32)
-        if not len(x):
-            return
-        rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
-        dur = len(x) / float(self.rate)
-        talk = getattr(self, "_muted_talk", 0.0)
-        talk = talk + dur if rms >= MUTED_SPEECH_RMS else max(0.0, talk - dur * 0.5)
-        self._muted_talk = talk
-        if talk >= MUTED_SPEECH_SEC:
-            self.muted_speech = True
+    def set_mic_muted(self, value, *, hold=False):
+        """hold — явный запрет автовключения до ручного возврата микрофона."""
+        with self._mic_lock:
+            if self.mic_muted == value and self.mic_hold == bool(value and hold):
+                return
+            self._discard_mic_pause()
+            self._mic_opened = self.mic_muted and not value
+            now = self.clock()
+            # Не отрезать конец слова перед паузой. Если за один блок режим
+            # сменился дважды, до последнего нажатия гарантируем тишину.
+            self._mic_boundary = now, not self.mic_muted and self._mic_boundary is None
+            self._set_muted("mic", value, now)
+            self.mic_hold = bool(value and hold)
+            self.muted_speech = False
+
+    def set_auto_unmute(self, enabled):
+        with self._mic_lock:
+            if self.auto_unmute_mic != enabled:
+                self.auto_unmute_mic = enabled
+                self._discard_mic_pause()
+                if self.mic_muted:
+                    self._mic_boundary = self.clock(), False
+                    self.muted_speech = False
+
+    def _voice_onset(self, ducker, block):
+        """Конец окна, подтвердившего речь. Щелчок быстро забываем, паузу между слогами допускаем."""
+        n = max(1, self.rate // 20)
+        for i in range(0, len(block), n):
+            frame = block[i:i + n]
+            if ducker.voiced(frame, strict=self.auto_unmute_mic):
+                self._muted_talk += len(frame)
+            else:
+                self._muted_talk = max(0, self._muted_talk - len(frame) * .5)
+            if self._muted_talk >= MUTED_SPEECH_SEC * self.rate:
+                return i + len(frame)
+        return 0
+
+    def _buffer_mic(self, t, block, onset):
+        """Пишем тишину до последних 400 мс. Когда голос подтверждён, возвращаем только этот отрезок."""
+        self._mic_pending.append((t, block))
+        excess = sum(len(x) for _, x in self._mic_pending) - round(MIC_PREROLL_SEC * self.rate)
+        if onset:
+            excess -= len(block) - onset
+        while excess > 0:
+            stamp, old = self._mic_pending[0]
+            frames = min(excess, len(old))
+            self._queue.put(("mic", stamp - (len(old) - frames) / self.rate, np.zeros(frames, np.float32)))
+            if frames == len(old):
+                self._mic_pending.pop(0)
+            else:
+                self._mic_pending[0] = (stamp, old[frames:])
+            excess -= frames
+        if onset:
+            # Исходные метки времени сохраняют синхронность со звуком ПК.
+            first, start = self._mic_pending[0]
+            self._set_muted("mic", False, first - len(start) / self.rate)
+            for stamp, samples in self._mic_pending:
+                self._queue.put(("mic", stamp, samples))
+            self._mic_pending.clear()
+            self._mic_opened = True
+
+    def _capture_mic(self, ducker, t, block):
+        """Решение принимаем в потоке звука: даже занятый интерфейс не обрежет первую фразу."""
+        with self._mic_lock:
+            if self._mic_boundary is not None:
+                when, was_on = self._mic_boundary
+                before = min(len(block), len(block) - round((t - when) * self.rate))
+                if t >= when:
+                    self._mic_boundary = None
+                if before > 0:
+                    # Один блок может захватить обе стороны ручного переключения.
+                    stamp = t - (len(block) - before) / self.rate
+                    if was_on:
+                        for item in ducker.feed(stamp, block[:before], not self.soften_mic):
+                            self._queue.put(item)
+                    else:
+                        for item in ducker.finish():
+                            self._queue.put(item)
+                        self._queue.put(("mic", stamp, np.zeros(before, np.float32)))
+                    block = block[before:]
+                    if not len(block):
+                        return
+            if not self.mic_muted:
+                for item in ducker.feed(t, block, self._mic_opened or not self.soften_mic):
+                    self._queue.put(item)
+                self._mic_opened = False
+                return
+
+            for item in ducker.finish():
+                self._queue.put(item)
+            # При отключённой автоматике достаточно одного предупреждения за паузу.
+            if self.mic_hold or (not self.auto_unmute_mic and self._muted_talk >= MUTED_SPEECH_SEC * self.rate):
+                self._queue.put(("mic", t, np.zeros_like(block)))
+                return
+
+            onset = self._voice_onset(ducker, block)
+            if self.auto_unmute_mic:
+                self._buffer_mic(t, block, onset)
+            else:
+                self._queue.put(("mic", t, np.zeros_like(block)))
+            if onset:
+                self.muted_speech = True
 
     def set_system_muted(self, value):
         """Звук компьютера в записи: True — тишина вместо собеседников и системных звуков."""
@@ -700,24 +803,19 @@ class AudioRecorder:
                     break
                 if block is not None and len(block):
                     track.error = ""
-                    if getattr(self, name + "_muted", False):
-                        if name == "mic":
-                            self._watch_muted_speech(block)
-                        block = np.zeros_like(block)
-                    if ducker is None:
-                        self._queue.put((name, t, block))
+                    if ducker is not None:
+                        self._capture_mic(ducker, t, block)
                     else:
-                        opened = self._mic_opened or not self.soften_mic
-                        self._mic_opened = False
-                        for item in ducker.feed(t, block, opened):
-                            self._queue.put(item)
+                        self._queue.put((name, t, np.zeros_like(block) if self.system_muted else block))
         except Exception as e:
             if self.running:
                 track.interruption = track.error = f"{SOURCE_LABELS[name]}: запись прервалась ({describe_error(e)})"
         finally:
             if ducker is not None:
-                for item in ducker.finish():
-                    self._queue.put(item)
+                with self._mic_lock:
+                    for item in ducker.finish():
+                        self._queue.put(item)
+                    self._discard_mic_pause()
             source.close()
 
     def _write_loop(self):

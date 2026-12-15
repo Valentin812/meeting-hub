@@ -545,6 +545,16 @@ def check_window(app):
     assert app.body.sashpos(0) == sash
 
 
+def check_popup(root, win):
+    root.update()
+    left, top, right, bottom = win._area
+    x, y = win.winfo_rootx(), win.winfo_rooty()
+    assert left <= x and top <= y and x + win.winfo_width() <= right and y + win.winfo_height() <= bottom
+    for btn in win.bar.winfo_children():
+        assert btn.winfo_ismapped() and btn.winfo_width() >= btn.winfo_reqwidth()
+        assert btn.winfo_height() >= btn.winfo_reqheight()
+
+
 def check_ui():
     # Работаем на копии, чтобы не трогать файл обучения в репозитории.
     work = Path(tempfile.mkdtemp())
@@ -605,6 +615,7 @@ def check_ui():
         return run
 
     def step(n=0):
+        from unittest.mock import patch
         if n < 4:
             root.after(300, guard(step), n + 1)
             return
@@ -627,12 +638,36 @@ def check_ui():
             app.refresh_prompt()
             root.update()
             assert app.prompt is not None and app.prompt.kind == kind, kind
+            check_popup(root, app.prompt)
+            app.prompt.set_text("Очень длинное название " * 12, "Подробности события\n" * 50)
+            check_popup(root, app.prompt)
+            assert app.prompt._scroll.winfo_ismapped()
             seen.append(kind)
         app.user_action("keep_meeting")
         assert det.state == IN_MEETING
         app.user_action("manual_end")
         assert det.state == IDLE and app.prompt is None
         assert not tk_vars(root) - existing, "Остались переменные окна обнаружения встречи"
+        with patch.object(app_mod.theme, "work_area", return_value=(32, 24, 620, 420)):
+            win = app.toast("Проблема записи\n" * 60, action=("Включить", lambda: None))
+            check_popup(root, win)
+            assert win._scroll.winfo_ismapped()
+            choice = app_mod.RecordingChoice(root, Path("20260101_120000.wav"), 67, lambda w, keep: w.destroy())
+            check_popup(root, choice)
+            assert (choice.winfo_rooty() + choice.winfo_height() <= win.winfo_rooty()
+                    or choice.winfo_rootx() + choice.winfo_width() <= win.winfo_rootx())
+            choice.keep()
+            win.destroy()
+            win = app.toast("🎙 Говорите…", compact=True)
+            check_popup(root, win)
+            win.label.config(text="Дописываю…")
+            check_popup(root, win)
+            assert win.label.winfo_width() >= win.label.winfo_reqwidth()
+            win.destroy()
+            app.update_toast(("8.0.0", {}, ""))
+            check_popup(root, app._update_toast)
+            app._update_toast.destroy()
+            app._update_toast = None
         # Запись по встрече: поддельные устройства, настоящие потоки и файлы.
         app.record_meetings.set(True)
         app.user_action("manual_start")
@@ -666,6 +701,10 @@ def check_ui():
             assert getattr(app.recorder, flag) != initial
             if control in (mic, system):
                 assert str(control.cget("image")[0]) == str(app._level_images[0])
+            if control is mic:
+                assert "при речи" in app.substatus.cget("text")
+                app.toggle_mic_mute(hold=True)
+                assert "ручного включения" in app.substatus.cget("text")
             control.invoke()
             assert getattr(app.recorder, flag) == initial
         app.user_action("manual_end")
@@ -678,6 +717,13 @@ def check_ui():
             root.after(200, guard(wait_saved), n + 1)
             return
         assert not app._saving_threads, "запись не сохранилась"
+        win = app._short_prompt
+        assert win is not None and len(app._short_recordings) == 1
+        check_popup(root, win)
+        assert not app.meeting_rows() and not getattr(app, "tq", None)
+        assert "30 с" in win.timer.cget("text")
+        next(btn for btn in win.bar.winfo_children() if btn.cget("text") == "Оставить").invoke()
+        assert app._short_prompt is None and not app._short_recordings
         app.refresh_records()
         rows = app.meeting_rows()
         assert len(rows) == 1, rows

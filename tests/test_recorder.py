@@ -135,6 +135,117 @@ class MicDucking(unittest.TestCase):
                 np.testing.assert_array_equal(result, wind)
 
 
+class MicPause(Base):
+    """Реальные потоки, сведение WAV и управляемое время без ожидания по таймеру."""
+
+    def record(self, samples, *, auto=True, actions=None, soften=True):
+        now = [100.]
+        source = mock.Mock(device="test mic")
+        rec = AudioRecorder(self.dir, Backend({"mic": source}, fail={"system"}), clock=lambda: now[0],
+                            rate=RATE, auto_unmute_mic=auto, soften_mic=soften)
+        done = threading.Event()
+        blocks = iter(enumerate(range(0, len(samples), rec.block)))
+
+        def read(frames):
+            entry = next(blocks, None)
+            if entry is None:
+                done.set()
+                rec._stop_requested.wait(3)
+                return None
+            i, start = entry
+            if i in (actions or {}):
+                actions[i](rec)
+            block = samples[start:start + frames]
+            now[0] += len(block) / RATE
+            return block
+
+        source.read.side_effect = read
+        rec.set_mic_muted(True)
+        rec.start()
+        try:
+            self.assertTrue(done.wait(3))
+            rec.write_block("system", now[0], np.full(len(samples), -.25))
+        finally:
+            result = rec.stop()
+        data, _ = read_stereo(result["path"])
+        self.assertEqual(len(data), len(samples))
+        self.assertTrue(np.all(data[:, 1] == int(-.25 * 32767)))
+        return rec, data[:, 0]
+
+    def test_quiet_short_answer_restores_consonant_across_blocks_without_ui(self):
+        for soften in (True, False):
+            with self.subTest(soften=soften):
+                rng = np.random.default_rng(42)
+                x = rng.normal(0, .002, RATE * 2).astype("f")
+                # Перед гласной — 100 мс «ш» и граница блока; сама гласная много тише старого порога.
+                x[RATE:RATE + 1200] = .004 * np.sin(np.arange(1200) * 2 * np.pi * 163 / RATE)
+                rec, mic = self.record(x, soften=soften)
+                self.assertFalse(rec.mic_muted)
+                self.assertTrue(rec.muted_speech)
+                self.assertFalse(mic[:int(.7 * RATE)].any())
+                first = slice(int(.9 * RATE), RATE + 1200)
+                np.testing.assert_array_equal(mic[first], (x[first] * 32767).astype("<i2"))
+                self.assertAlmostEqual(rec.meta["mic_muted_sec"], .7, places=1)
+
+    def test_wind_keyboard_beep_and_single_voiced_frame_do_not_unlock_or_leak_on_stop(self):
+        rng = np.random.default_rng(63)
+        x = rng.normal(0, .07, RATE * 5).astype("f")
+        x[RATE:2 * RATE] = np.convolve(x[RATE:2 * RATE], np.hanning(55), "same") * .06
+        x[2 * RATE] = .95
+        x[3 * RATE:4 * RATE] = .2 * np.sin(np.arange(RATE) * 2 * np.pi * 1000 / RATE)
+        x[-400:] = .06 * np.sin(np.arange(400) * 2 * np.pi * 180 / RATE)
+        rec, mic = self.record(x)
+        self.assertTrue(rec.mic_muted)
+        self.assertFalse(rec.muted_speech or mic.any())
+
+    def test_manual_mute_and_opt_out_never_replay_buffered_audio(self):
+        x = np.full(RATE * 2, .002, dtype="f")
+        x[RATE:] = .05 * np.sin(np.arange(RATE) * 2 * np.pi * 190 / RATE)
+        for auto, action in ((True, lambda rec: rec.set_mic_muted(True, hold=True)),
+                             (True, lambda rec: rec.set_auto_unmute(False)),
+                             (False, lambda rec: None)):
+            rec, mic = self.record(x, auto=auto, actions={4: action, 6: lambda rec: rec.set_mic_muted(False)})
+            self.assertFalse(mic[:RATE * 3 // 2].any())
+            self.assertTrue(mic[RATE * 3 // 2:].any())
+            self.assertFalse(rec.mic_muted or rec.mic_hold or rec.muted_speech)
+
+    def test_manual_mute_and_return_inside_blocks_preserve_exact_audio_boundaries(self):
+        x = .02 * np.sin(np.arange(RATE) * 2 * np.pi * 140 / RATE)
+        rec = AudioRecorder(self.dir, rate=RATE, auto_unmute_mic=True, soften_mic=False,
+                            clock=mock.Mock(side_effect=[.125, .625]))
+        duck = rec_mod.MicDucker(RATE)
+        rec.set_mic_muted(True, hold=True)
+        for i, block in enumerate(np.split(x, 4)):
+            if i == 2:
+                rec.set_mic_muted(False)
+            rec._capture_mic(duck, (i + 1) * .25, block)
+        mic = np.concatenate([rec._queue.get_nowait()[2] for _ in range(rec._queue.qsize())])
+        expected = x.copy()
+        expected[RATE // 8:5 * RATE // 8] = 0
+        np.testing.assert_array_equal(mic, expected)
+
+    def test_long_pause_is_bounded_and_opt_in_cannot_restore_previous_speech(self):
+        now = [0.]
+        rec = AudioRecorder(self.dir, clock=lambda: now[0], rate=RATE, auto_unmute_mic=False)
+        duck = rec_mod.MicDucker(RATE)
+        voice = .02 * np.sin(np.arange(rec.block) * 2 * np.pi * 160 / RATE)
+        rec.set_mic_muted(True)
+        rec._capture_mic(duck, .25, voice)
+        now[0] = .5
+        rec.set_auto_unmute(True)
+        rec._capture_mic(duck, .5, voice)
+        for i in range(120):
+            now[0] += .25
+            rec._capture_mic(duck, now[0], np.zeros_like(voice))
+            while not rec._queue.empty():
+                self.assertFalse(rec._queue.get_nowait()[2].any())
+            self.assertLessEqual(sum(len(x) for _, x in rec._mic_pending), .4 * RATE)
+        self.assertTrue(rec.mic_muted)
+        rec._capture_mic(duck, now[0] + .25, voice)
+        self.assertFalse(rec.mic_muted)
+        self.assertFalse(rec._mic_pending)
+
+
 class Realtime(Base):
     def test_disconnect_after_open_retries_and_marks_failed(self):
         source = mock.Mock(device="устройство")
