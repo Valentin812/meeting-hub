@@ -186,17 +186,21 @@ def _patterns(query):
     return out
 
 
-def _texts(folder, stem):
+def _texts(folder, stem, meta=None):
     """(название, итоги, строки расшифровки) для поиска; всё в нижнем регистре сравнивается отдельно."""
-    meta, summary = {}, {}
-    try:
-        meta = json.loads(_read_raw(folder / f"{stem}.json"))
-    except ValueError:
-        pass
+    if meta is None:
+        try:
+            meta = json.loads(_read_raw(folder / f"{stem}.json"))
+        except ValueError:
+            meta = {}
     try:
         summary = json.loads(_read_raw(folder / f"{stem}.summary.json"))
     except ValueError:
-        pass
+        summary = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    if not isinstance(summary, dict):
+        summary = {}
     title = " ".join(str(meta.get(k) or "") for k in ("title", "window", "meeting", "description"))
     parts = [str(x) for x in summary.get("summary") or []]
     for key, field in (("decisions", "text"), ("tasks", "task"), ("open_questions", "question")):
@@ -224,17 +228,23 @@ def _snippet(line, pattern, width=110):
     return ("…" if start else "") + line[start:start + width].strip() + ("…" if start + width < len(line) else "")
 
 
-def search_hits(folder, query):
+def search_hits(folder, query, *, items=None, cancelled=None):
     """Поиск по всем встречам. {имя записи: {"score": число, "snippet": фрагмент}} — встречи, где есть ВСЕ слова
     запроса (название, описание, итоги, расшифровка; окончания слов не важны). None, если запрос пустой."""
     pats = _patterns(query)
     if not pats:
         return None
     folder = Path(folder)
-    stems = {p.name.split(".")[0] for p in folder.glob("*") if STEM_RE.match(p.name.split(".")[0])}
+    if items is None:
+        sources = dict.fromkeys(p.name.split(".")[0] for p in folder.glob("*") if STEM_RE.match(p.name.split(".")[0]))
+    else:
+        # Интерфейс уже перечислил архив и проверил актуальность названий.
+        sources = {it["path"].stem: it for it in items if STEM_RE.match(it["path"].stem)}
     found = {}
-    for stem in stems:
-        title, summary, lines = _texts(folder, stem)
+    for stem, meta in sources.items():
+        if cancelled and cancelled():
+            return None
+        title, summary, lines = _texts(folder, stem, meta)
         tl, sl, xl = title.casefold(), summary.casefold(), "\n".join(lines).casefold()
         if not all(p in tl or p in sl or p in xl for p in pats):
             continue
@@ -245,6 +255,8 @@ def search_hits(folder, query):
             hits = sum(1 for p in pats if p in low)
             if hits > best_hits:
                 best, best_hits = _snippet(line, next(p for p in pats if p in low)), hits
+                if hits == len(pats):
+                    break
         if not best:
             for line in summary.splitlines():
                 low = line.casefold()

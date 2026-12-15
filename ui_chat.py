@@ -75,9 +75,11 @@ class ChatUI:
             theme.text_style(self.all_chat_log, self.pal, paper=True)
 
     # ---- журнал
-    def _chat_key(self):
+    def _chat_key(self, *, confidential=None):
         sel = getattr(self, "selected", None)
-        cloud = bool(sel and self.cloud_chat_on() and not self.is_confidential(sel))
+        cloud = bool(sel and self.cloud_chat_on())
+        if cloud and (self.is_confidential(sel) if confidential is None else confidential):
+            cloud = False
         return (str(sel) if sel is not None else "", cloud)
 
     def _chat_write(self, text, tag=None):
@@ -86,20 +88,24 @@ class ChatUI:
         self.chat_log.see("end")
         self.chat_log.config(state="disabled")
 
-    def render_chat(self):
+    def render_chat(self, *, confidential=None, has_audio=None):
         """Показать диалог выбранной встречи (вызывается при смене встречи)."""
         if not hasattr(self, "chat_log"):
             return
-        if self.chat_busy and getattr(self, "_chat_shown", None) == self._chat_key():
+        # Карточка уже прочитала описание. Перед отправкой chat_send проверит его заново.
+        key = self._chat_key(confidential=confidential)
+        if self.chat_busy and self._chat_shown == key:
             return                                     # идёт ответ — не стираем его на полуслове
-        self._chat_shown = self._chat_key()
-        if getattr(self, "selected", None) and self.selected.exists():
+        self._chat_shown = key
+        if has_audio is None:
+            has_audio = getattr(self, "selected", None) and self.selected.exists()
+        if has_audio:
             self.chat_game.pack(anchor="w", before=self.chat_note, pady=(6, 0))
         else:
             self.chat_game.pack_forget()
         if hasattr(self, "chat_note"):
             self.chat_note.config(text=self.chat_note_text())
-        hist = self.chat_histories.get(self._chat_key(), [])
+        hist = self.chat_histories.get(key, [])
         chunks = []
         if not hist:
             chunks.append(("Спросить о встрече\n", ("first_h", "spark")))
@@ -150,6 +156,8 @@ class ChatUI:
             return
         wav = self.selected
         key = self._chat_key()
+        if key != self._chat_shown:
+            self.render_chat()
         context = self._chat_context(wav, question)
         if not context.strip():
             self._chat_write("В этой встрече пока нет ни расшифровки, ни итогов — спрашивать не о чем.\n", "hint")
@@ -185,7 +193,9 @@ class ChatUI:
         threading.Thread(target=work, name="ai-chat", daemon=True).start()
 
     def _chat_piece(self, key, text):
-        if key == self._chat_key():
+        # Приходят десятки фрагментов в секунду. Сравниваем с открытым диалогом,
+        # не открывая файл описания заново для каждого фрагмента.
+        if key == self._chat_shown:
             self._chat_write(text)
 
     def _chat_done(self, key, answer, error):
@@ -195,13 +205,13 @@ class ChatUI:
         if error:
             hint = ("Не удалось связаться с локальной моделью. Откройте ⚙ → «Расшифровка и итоги» → "
                     f"«Установить ИИ…». Подробности: {error[:150]}")
-            if key == self._chat_key():
+            if key == self._chat_shown:
                 self._chat_write(hint + "\n\n", "hint")
             if hist and hist[-1]["role"] == "user":
                 hist.pop()
             return
         hist.append({"role": "assistant", "content": answer.strip() or "(пустой ответ)"})
-        if key == self._chat_key():
+        if key == self._chat_shown:
             self._chat_write("\n\n")
 
 

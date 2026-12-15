@@ -5,6 +5,7 @@
 протокол всё равно содержит расшифровку.
 """
 import html
+import io
 import json
 from pathlib import Path
 
@@ -148,7 +149,7 @@ def docx_available():
         return False
 
 
-def build_docx(wav, meta, result, segments, path):
+def build_docx(wav, meta, result, segments):
     """Протокол в Word: заголовок, дата, резюме, решения, задачи таблицей, вопросы, расшифровка."""
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH  # noqa: F401
@@ -223,28 +224,59 @@ def build_docx(wav, meta, result, segments, path):
         nr.font.size = Pt(9)
         nr.font.color.rgb = muted
     if segments:
+        from docx.oxml import parse_xml
         doc.add_paragraph("Расшифровка", style="Heading 1")
+        # У всех реплик только два варианта оформления. Один раз задаём стили
+        # через python-docx и копируем пустой абзац до заполнения его текстом.
+        layouts = {}
         for s in segments:
-            p = doc.add_paragraph()
-            p.paragraph_format.space_after = Pt(4)
-            t = p.add_run(tr.stamp(s["start"]) + "  ")
-            t.font.color.rgb = muted
-            t.font.size = Pt(9)
-            who = p.add_run(s["speaker"] + ": ")
-            who.bold = True
-            who.font.color.rgb = RGBColor(0x00, 0x5F, 0xB8) if s["speaker"] == tr.SPEAKERS[0] else RGBColor(0x7A, 0x3D, 0xB8)
-            p.add_run(s["text"])
-    tmp = Path(str(path) + ".tmp")
-    doc.save(str(tmp))
-    tmp.replace(path)
-    return Path(path)
+            me = s["speaker"] == tr.SPEAKERS[0]
+            if me not in layouts:
+                p = doc.add_paragraph()
+                p.paragraph_format.space_after = Pt(4)
+                t = p.add_run()
+                t.font.color.rgb = muted
+                t.font.size = Pt(9)
+                who = p.add_run()
+                who.bold = True
+                who.font.color.rgb = RGBColor(0x00, 0x5F, 0xB8) if me else RGBColor(0x7A, 0x3D, 0xB8)
+                p.add_run()
+                last = p._p
+                layouts[me] = last.xml
+            else:
+                paragraph = parse_xml(layouts[me])
+                last.addnext(paragraph)
+                last = paragraph
+            values = (tr.stamp(s["start"]) + "  ", s["speaker"] + ": ", s["text"])
+            for run, value in zip(last.r_lst, values):
+                if "\n" in value or "\r" in value or "\t" in value:
+                    run.text = value         # python-docx вставит переносы и табуляцию
+                else:
+                    run.add_t(value)
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    return buffer.getvalue()
 
 
-def write_docx(wav):
-    """Протокол в Word рядом с записью. None — если нет данных или нет python-docx."""
+def prepare_docx(wav):
+    """Сборка в памяти: пока готовится Word, встречу могут изменить или удалить."""
     if not docx_available():
         return None
     meta, result, segments = load_parts(wav)
     if not result and not segments:
         return None
-    return build_docx(wav, meta, result, segments, docx_path(wav))
+    return build_docx(wav, meta, result, segments)
+
+
+def save_docx(wav, data):
+    path = docx_path(wav)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return path
+
+
+def write_docx(wav):
+    """Протокол в Word рядом с записью. None — если нет данных или нет python-docx."""
+    data = prepare_docx(wav)
+    return save_docx(wav, data) if data is not None else None

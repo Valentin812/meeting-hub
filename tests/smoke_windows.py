@@ -158,6 +158,7 @@ def check_appearance(app):
     original = app.pal["name"], app.pal["reading_size"]
     text = app.tr_text
     app.detail_nb.select(text.master)
+    app.root.update()
     app._write(text, [("Текст реплики\n" * 100, ())])
     existing = tk_vars(app.root)
     picker = open_picker()
@@ -209,14 +210,58 @@ def check_appearance(app):
                   and w.cget("text").startswith("Приглушать микрофон"))
     assert soften.instate(["selected"])
     soften.invoke()
+    warm = next(w for w in children(app.settings_win) if isinstance(w, ttk.Checkbutton)
+                and w.cget("text").startswith("Держать модель"))
+    assert not warm.instate(["selected"])
+    warm.invoke()
     press("Сохранить")
     assert not tk_vars(app.root) - existing, "После сохранения остались переменные настроек"
     saved = app.load_settings()
     assert saved["theme"] == "office" and saved["reading_size"] == 10
     assert saved["soften_mic"] is False
+    assert saved["dictation_prewarm"] is True
     with patch.object(theme, "windows_dark", return_value=True):
         app.sync_system_theme()
         assert app.pal["name"] == "office"
+
+    # При прокрутке длинной расшифровки подсветка должна доезжать до конца.
+    with patch.object(app, "search_query", return_value="текст"):
+        app._highlight_search()
+        text.yview_moveto(1)
+        app.root.update()
+        assert "found" in text.tag_names("100.1") and text.bbox("100.1")
+        text.yview_moveto(0)
+        app.root.update()
+        assert "found" in text.tag_names("1.1") and text.bbox("1.1")
+    app._highlight_search()
+    assert not text.tag_ranges("found")
+
+
+def check_meeting_list(app):
+    """Длинный список не должен создавать отдельные окна и рисунки для всех встреч."""
+    from unittest.mock import patch
+    root, lst = app.root, app.records_tree
+    canvas = lst.canvas
+    rows = [dict(day=str(i // 3), iid=str(i), title=f"Встреча {i}", info="10:00", key="text", chip="Текст")
+            for i in range(300)]
+    with patch.object(lst, "on_select") as select:
+        lst.set_rows(rows)
+        root.update()
+        assert len(canvas.find_all()) < len(rows)
+        canvas.yview_moveto(1)
+        root.update()
+        y = canvas.winfo_height() - 15
+        canvas.event_generate("<ButtonPress-1>", x=20, y=y)
+        canvas.event_generate("<ButtonRelease-1>", x=20, y=y)
+        root.update()
+        select.assert_called_once_with("299")
+        lst.move(-1)
+        select.assert_called_with("298")
+        lst.select("0")
+        root.update()
+        assert canvas.yview()[0] == 0 and len(canvas.find_all()) < len(rows)
+    app.refresh_records()
+    root.update()
 
 
 def check_reading(app):
@@ -225,6 +270,17 @@ def check_reading(app):
     import theme
 
     root = app.root
+
+    def wait_search():
+        deadline = time.monotonic() + 5
+        while app._search_stop is not None:
+            assert time.monotonic() < deadline, "Не дождались фонового поиска"
+            root.update()
+            root.after(5)
+        root.update()
+
+    def highlighted(stamp):
+        return app.tr_text.get("now.first", "now.last").startswith(stamp + "\t")
 
     def click(text, index):
         text.see(index)
@@ -241,13 +297,39 @@ def check_reading(app):
     root.update()
     assert app.search_var.get() == "" and not app.search_query()
     app.focus_search()
+    app.detail_nb.select(app.sum_text.master)
+    root.update()
+    app.search_var.set("нет такого")
+    app._open_result()
+    app.clear_search()
+    root.update()
+    assert len(app.meeting_rows()) == 4 and not app._open_pending
     app.search_var.set("следующая планёрка")
     app._open_result()       # Enter раньше таймера поиска
-    root.update()
+    wait_search()
     assert app.selected.stem == "20261026_100500"
     assert app.d_title.cget("text") == "Планёрка отдела продаж"
     assert app.proto_btn.winfo_width() >= app.proto_btn.winfo_reqwidth()
     assert app.task_text.tag_ranges("found") and app.sum_text.tag_ranges("found")
+    assert not app.tr_text.get("1.0", "end-1c")  # в итогах есть совпадение, не грузим вкладку целиком
+    app.detail_nb.select(app.tr_text.master)
+    root.update()
+    assert app.tr_text.tag_ranges("found") and app.tr_text.bbox("found.first")
+    app.detail_nb.select(app.sum_text.master)
+    root.update()
+    # Совпадение только в последней реплике: Enter сам откроет вкладку и прокрутит её после Map.
+    app.search_var.set("сначала")
+    app._open_result()
+    wait_search()
+    assert app.detail_nb.select() == str(app.tr_text.master)
+    assert app.tr_text.get("found.first", "found.last") == "сначала" and app.tr_text.bbox("found.first")
+    app.tr_text.yview_moveto(0)
+    root.update()
+    app._open_result()
+    root.update()
+    assert app.tr_text.bbox("found.first")
+    app.detail_nb.select(app.sum_text.master)
+    root.update()
     with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as put:
         app.more_menu.invoke("Копировать итоги")
         copied = put.call_args.args[0]
@@ -271,7 +353,7 @@ def check_reading(app):
     tr = app.tr_text
     click(task, "ref1.first+3c")
     assert app.detail_nb.select() == str(tr.master)
-    assert tr.tag_ranges("now") == tr.tag_ranges("seg5") and tr.bbox("seg5.first")
+    assert highlighted("00:00:59") and tr.bbox("now.first")
     assert not tr.tag_ranges("playable") and not app.pbar.winfo_ismapped()
     app.detail_nb.select(app.chat_tab)
     root.update()
@@ -289,7 +371,7 @@ def check_reading(app):
     assert not app.tr_text.tag_ranges("playable") and not app.chat_game.winfo_ismapped()
     app.search_var.set("нет такого")
     app.refresh_records()
-    root.update()
+    wait_search()
     assert not app.meeting_rows() and app.empty_action.winfo_ismapped()
     app.empty_action.invoke()
     root.update()
@@ -300,6 +382,7 @@ def check_reading(app):
         shutil.copyfile(ROOT / "tests" / "data" / "demo" / ("20261026_100500" + suffix), recording.with_suffix(suffix))
     transcript = recording.with_suffix(".transcript.json")
     data = json.loads(transcript.read_text(encoding="utf-8"))
+    data["segments"][1]["text"] += "\nЕщё одна строка реплики."
     data["segments"][4]["end"] = 67  # голоса перекрываются
     data["segments"][5]["word_starts"] = [59.05, 59.5, 60., 60.3, 60.6, 61.3, 62., 62.4, 64.5, 65.2]
     transcript.write_text(json.dumps(data), encoding="utf-8")
@@ -312,11 +395,49 @@ def check_reading(app):
     app.detail_nb.select(app.sum_text.master)
     root.update()
     assert app.selected == recording and app.pbar.winfo_ismapped()
+    # По команде копирования текст доступен и без открытия вкладки.
+    with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as put:
+        app.more_menu.invoke("Копировать расшифровку")
+        assert "Ещё одна строка реплики." in put.call_args.args[0]
+    app.detail_nb.select(tr.master)
+    root.update()
+    tr.tag_add("sel", "4.1", "8.0")  # вторая реплика с переносом + третья, до начала четвёртой
+    assert app.selected_segments() == [1, 2]
+    tr.tag_remove("sel", "1.0", "end")
+    with patch.object(app, "tq", Mock(status={str(recording): {"state": "running", "progress": .42}}), create=True):
+        app.refresh_records()
+        tr.tag_add("sel", "5.0", "5.end")
+        app.tq.status[str(recording)]["progress"] = .75
+        app._refresh_progress()
+        assert "75%" in app.action_text.cget("text")
+        assert tr.get("sel.first", "sel.last") == "Ещё одна строка реплики."
+    app.refresh_records()
+    root.update()
+    app.detail_nb.select(app.sum_text.master)
+    root.update()
+    app.show_meeting(recording, force=True)
+    assert not tr.get("1.0", "end-1c")  # отложенная отрисовка не оставляет текст предыдущей встречи
+    # Изменившиеся итоги и новая расшифровка должны сбрасывать координаты перехода.
+    original = summary.read_bytes()
+    data["tasks"][1]["evidence"] = "сборка готова"
+    summary.write_text(json.dumps(data), encoding="utf-8")
+    app.refresh_records()
+    assert app._task_targets[1][0] == 1
+    original_tr = transcript.read_bytes()
+    edited = json.loads(original_tr)
+    edited["segments"][1]["text"] = "Иное обсуждение."
+    edited["segments"][2]["text"] += " Сборка готова."
+    transcript.write_text(json.dumps(edited), encoding="utf-8")
+    app.refresh_records()
+    assert app._task_targets[1][0] == 2
+    summary.write_bytes(original)
+    transcript.write_bytes(original_tr)
+    app.refresh_records()
     with patch.object(app, "play_from") as play:
         click(app.sum_text, "ref0.first+3c")
         play.assert_not_called()
-        assert tr.tag_ranges("now") == tr.tag_ranges("seg3") and tr.bbox("seg3.first")
-        click(tr, "seg3.first+1lines+1c")
+        assert highlighted("00:00:35") and tr.bbox("now.first")
+        click(tr, "now.first+1lines+1c")
         play.assert_called_once_with(35)
         app.detail_nb.select(app.tasks_tab)
         click(task, "ref1.first+3c")
@@ -351,14 +472,14 @@ def check_reading(app):
         app.detail_nb.select(tr.master)
         root.update()
         assert tr.get("now_word.first", "now_word.last") == "Давай"
-        assert tr.bbox("now_word.first") and tr.tag_ranges("now") == tr.tag_ranges("seg5")
+        assert tr.bbox("now_word.first") and highlighted("00:00:59")
         player.position = 64.3
         app._player_update()
         assert tr.get("now_word.first", "now_word.last") == "сначала"
         tr.tag_add("sel", "now_word.first", "now_word.last")
         player.position = 66.5
         app._player_update()
-        assert tr.tag_ranges("now") == tr.tag_ranges("seg4")
+        assert highlighted("00:00:48")
         player.position = 68
         app._player_update()
         assert not tr.tag_ranges("now") and not tr.tag_ranges("now_word")
@@ -381,6 +502,7 @@ def check_reading(app):
         assert player.position == position
         app.search_var.set("нет такого")
         app.refresh_records()
+        wait_search()
         player.stop.assert_called_once()
 
 
@@ -396,6 +518,31 @@ def check_window(app):
         root.update()
     assert app.body.winfo_ismapped()
     assert (app.body.winfo_width(), app.body.winfo_height()) == (root.winfo_width(), root.winfo_height())
+    sash = app.body.sashpos(0)
+    app.body.event_generate("<ButtonPress-1>", x=sash + 1, y=100)
+    app.body.event_generate("<B1-Motion>", x=sash - 9, y=100)
+    root.update()
+    assert app.body.sashpos(0) == sash
+    app.body.event_generate("<ButtonRelease-1>", x=sash - 9, y=100)
+    root.update()
+    assert app.body.sashpos(0) == sash - 10
+    app.body.sashpos(0, sash)
+    app.body.event_generate("<ButtonPress-1>", x=sash + 1, y=100)
+    app.body.event_generate("<B1-Motion>", x=sash - 9, y=100)
+    root.update()
+    root.focus_force()
+    root.event_generate("<Escape>")
+    app.body.event_generate("<ButtonRelease-1>", x=sash - 9, y=100)
+    root.update()
+    assert app.body.sashpos(0) == sash
+    app.body.event_generate("<ButtonPress-1>", x=sash + 1, y=100)
+    app.body.event_generate("<B1-Motion>", x=sash - 9, y=100)
+    root.update()
+    root.withdraw()
+    root.update()
+    root.deiconify()
+    root.update()
+    assert app.body.sashpos(0) == sash
 
 
 def check_ui():
@@ -540,6 +687,7 @@ def check_ui():
         app.show_meeting(app.selected, force=True)
         assert app.d_title.cget("text"), "пустой заголовок встречи"
         check_window(app)
+        check_meeting_list(app)
         check_appearance(app)
         app.open_journal_window()
         root.update()

@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -52,6 +53,15 @@ class Base(unittest.TestCase):
 
 
 class Pure(Base):
+    def test_checking_whisper_does_not_import_engine(self):
+        (self.dir / "faster_whisper.py").write_text("raise AssertionError('unexpected import')", encoding="utf-8")
+        with mock.patch.object(sys, "path", [str(self.dir), *sys.path]), mock.patch.dict(sys.modules):
+            sys.modules.pop("faster_whisper", None)
+            self.assertTrue(tr.LocalWhisper.available()[0])
+            self.assertNotIn("faster_whisper", sys.modules)
+            with self.assertRaisesRegex(tr.TranscriptionError, "unexpected import"):
+                tr.LocalWhisper(self.dir).load()
+
     def test_whisper_returns_word_times_only_for_dictation(self):
         samples = np.full(16000, .0015, dtype=np.float32)
         words = [SimpleNamespace(word=" Да,", start=.1, end=.3), SimpleNamespace(word=" да.", start=.45, end=.7)]
@@ -117,8 +127,31 @@ class Pure(Base):
         self.assertGreater(float(mine.max()), 0.4)
         self.assertTrue(tr.is_silent(theirs))
 
+    def test_resampling_slices_keeps_the_file_time_grid(self):
+        w = self.dir / "stereo.wav"
+        n = 44100 * 2 + 19
+        signal = np.sin(np.arange(n) * .31)
+        make_wav(w, -signal, signal, rate=44100)
+        original = (signal * 32767).astype("<i2").astype(np.float32) / 32768
+        expected = np.interp(np.linspace(0, n - 1, round(n * 16000 / 44100)), np.arange(n), original)
+        with mock.patch.object(tr, "BLOCK_SAMPLES", 12000):
+            track = tr.WavChannel(w, 1)
+            for a, b in ((20000, 26000), (100, 1600), (11990, 12011), (len(track) - 30, len(track) + 10)):
+                np.testing.assert_array_equal(track[a:b], expected[a:b].astype(np.float32))
+            np.testing.assert_array_equal(track.as_array(), expected.astype(np.float32))
+
 
 class File(Base):
+    def test_cancel_during_audio_scan_does_not_publish_partial_transcript(self):
+        w = self.dir / "cancel.wav"
+        make_wav(w, np.full(32000, .2), np.zeros(32000))
+        stop = mock.Mock(side_effect=[None, tr.Cancelled()])
+        engine = Fake()
+        with mock.patch.object(tr, "BLOCK_SAMPLES", 16000), self.assertRaises(tr.Cancelled):
+            tr.transcribe_file(w, engine, should_stop=stop)
+        self.assertFalse(engine.calls)
+        self.assertFalse(any(p.exists() for p in tr.output_paths(w)))
+
     def test_all_zero_audio_does_not_create_transcript(self):
         w = self.dir / "blocked.wav"
         make_wav(w, np.zeros(16000, dtype=np.float32), np.zeros(16000, dtype=np.float32))
@@ -164,6 +197,29 @@ class Queue(Base):
         self.assertEqual(done, ["done"])
         self.assertTrue(tr.has_transcript(w))
         q.close()
+
+    def test_queue_reuses_model_then_releases_it_while_idle(self):
+        released = threading.Event()
+
+        class Engine(Fake):
+            def __del__(self):
+                released.set()
+
+        factory = mock.Mock(side_effect=Engine)
+        q = tr.TranscriptionQueue(factory)
+        self.addCleanup(q.close)
+        q.IDLE_SECONDS = .1
+        first, second = self.wav(), self.wav("b.wav")
+        q.set_paused(True)
+        q.add(first)
+        q.add(second)
+        q.set_paused(False)
+        self.assertTrue(released.wait(5))
+        self.assertTrue(tr.has_transcript(first) and tr.has_transcript(second))
+        factory.assert_called_once()
+        q.add(first)
+        self.wait(q, first, ("done",))
+        self.assertEqual(factory.call_count, 2)
 
     def test_pause_blocks_start_until_resume(self):
         q = tr.TranscriptionQueue(Fake)

@@ -18,6 +18,7 @@ MIC_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\Co
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 _proc_names = {}
+_window_api = None
 
 
 def _process_name(pid, kernel32, wintypes, ctypes):
@@ -40,13 +41,8 @@ def _process_name(pid, kernel32, wintypes, ctypes):
     return name
 
 
-def list_windows():
-    """Вернуть [(заголовок, процесс)] для видимых окон с непустым заголовком."""
-    if os.name != "nt":
-        return []
-    import ctypes
-    from ctypes import wintypes
-
+def _bind_windows(ctypes, wintypes):
+    """Сигнатуры WinAPI настраиваем один раз: обёртки DLL и их функции ссылаются друг на друга."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -61,7 +57,20 @@ def list_windows():
     kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                     ctypes.POINTER(wintypes.DWORD)]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return user32, kernel32, enum_proc
 
+
+def list_windows():
+    """Вернуть [(заголовок, процесс)] для видимых окон с непустым заголовком."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    global _window_api
+    if _window_api is None:
+        _window_api = _bind_windows(ctypes, wintypes)
+    user32, kernel32, enum_proc = _window_api
     own_pid = os.getpid()
     found = []
 

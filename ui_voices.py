@@ -26,6 +26,45 @@ class VoicesUI:
     def voice_busy(self):
         return bool(getattr(self, "voice_jobs", None))
 
+    def _release_voice_model(self):
+        self._voice_idle_job = None
+        self._release_model("_embedder")
+
+    def _voice_job(self, process, done):
+        """Одна модель на разбор встреч и исправление имён. Таймером управляет только Tk."""
+        if self._voice_idle_job is not None:
+            self.root.after_cancel(self._voice_idle_job)
+            self._voice_idle_job = None
+        self._voice_users += 1
+
+        def finish(result, error):
+            self._voice_users -= 1
+            if not self._voice_users and self._embedder is not None:
+                self._voice_idle_job = self.root.after(5 * 60 * 1000, self._release_voice_model)
+            done(result, error)
+
+        def work():
+            try:
+                # Несколько записей могут закончиться подряд. Не загружаем вторую
+                # копию модели и не пишем один файл голосовых профилей параллельно.
+                with self._voice_lock:
+                    if self._embedder is None:
+                        ok, why = voices.available()
+                        if not ok:
+                            raise voices.VoicesError(why)
+                        if not voices.model_ready(self.data_dir):
+                            self._ui_calls.put((self._journal_note, (
+                                "Скачиваю модель голосов", "один раз, около 27 МБ", "auto")))
+                            voices.download_model(self.data_dir)
+                        self._embedder = voices.Embedder(voices.model_path(self.data_dir))
+                    result = process(self._embedder)
+                self._ui_calls.put((finish, (result, "")))
+            except Exception as e:
+                self.log.exception("Обработка голосов")
+                self._ui_calls.put((finish, (None, str(e))))
+
+        threading.Thread(target=work, name="voices", daemon=True).start()
+
     def run_voices(self, wav, then=None, manual=False, speakers=None):
         """Определить голоса встречи. then() вызывается в потоке интерфейса в любом случае."""
         wav = Path(wav)
@@ -35,9 +74,8 @@ class VoicesUI:
         jobs.add(str(wav))
         self.refresh_status()
         profiles = self.voice_profiles()
-        data_dir = self.data_dir
 
-        def finish(note="", result=None, error=""):
+        def finish(result, error):
             jobs.discard(str(wav))
             if error:
                 self._journal_note("Голоса не определены", f"{wav.name}: {error}", "auto" if not manual else "user")
@@ -62,26 +100,7 @@ class VoicesUI:
             if then is not None:
                 then()
 
-        def work():
-            try:
-                ok, why = voices.available()
-                if not ok:
-                    raise voices.VoicesError(why)
-                if not voices.model_ready(data_dir):
-                    self._ui_calls.put((lambda: self._journal_note(
-                        "Скачиваю модель голосов", "один раз, около 27 МБ", "auto"), ()))
-                    voices.download_model(data_dir)
-                emb = getattr(self, "_embedder", None)
-                if emb is None:
-                    emb = self._embedder = voices.Embedder(voices.model_path(data_dir))
-                result = voices.analyze(wav, emb, profiles, speakers=speakers)
-                err = ""
-            except Exception as e:
-                self.log.exception("Голоса")
-                result, err = None, str(e)
-            self._ui_calls.put((lambda: finish(result=result, error=err), ()))
-
-        threading.Thread(target=work, name="voices", daemon=True).start()
+        self._voice_job(lambda emb: voices.analyze(wav, emb, profiles, speakers=speakers), finish)
 
     # ------------------------------------------------------------------
     # Вкладка «Голоса»
@@ -103,18 +122,15 @@ class VoicesUI:
     # ------------------------------------------------------------------
     def selected_segments(self):
         """Номера реплик, которых касается выделение мышью в расшифровке."""
-        text = self.tr_text
         try:
-            first, last = text.index("sel.first"), text.index("sel.last")
+            first = self._segment_at("sel.first")
+            last = self._segment_at("sel.last -1c")
         except tk.TclError:                                # выделения нет — берём реплику, по которой щёлкнули
             last_seg = getattr(self, "_last_seg", None)
             return [last_seg] if last_seg is not None and last_seg < len(getattr(self, "_segments", [])) else []
-        hit = []
-        for i, (_s, _e, tag) in enumerate(getattr(self, "_segments", [])):
-            ranges = text.tag_ranges(tag)
-            if ranges and text.compare(ranges[0], "<", last) and text.compare(ranges[-1], ">", first):
-                hit.append(i)
-        return hit
+        if first is None:
+            return []
+        return list(range(first, last + 1 if last is not None else len(self._segments)))
 
     def fix_selected_voice(self):
         wav = self.selected
@@ -198,41 +214,24 @@ class VoicesUI:
     def _run_reassign(self, wav, idx, name, quiet=False, then=None):
         """Перенести реплики к человеку и запомнить голос (в фоне). quiet — без обновления протокола (игра)."""
         profiles = self.voice_profiles()
-        data_dir = self.data_dir
         if not quiet:
             self.last_event_text = "Запоминаю голос и исправляю подписи…"
             self.refresh_status()
 
-        def work():
-            try:
-                ok, why = voices.available()
-                if not ok:
-                    raise voices.VoicesError(why)
-                if not voices.model_ready(data_dir):
-                    voices.download_model(data_dir)
-                emb = getattr(self, "_embedder", None)
-                if emb is None:
-                    emb = self._embedder = voices.Embedder(voices.model_path(data_dir))
-                voices.reassign_segments(wav, idx, name, emb, profiles)
-                err = ""
-            except Exception as e:
-                self.log.exception("Исправление голоса")
-                err = str(e)
+        def done(_result, err):
+            if then is not None:
+                then(err)
+                return
+            self.last_event_text = ""
+            if err:
+                messagebox.showwarning("Голоса", err, parent=self.root)
+            else:
+                self._journal_note("Голос исправлен", f"{wav.name}: реплик {len(idx)} → {name}", "user",
+                                   file=wav.name)
+                self._voices_changed(wav)
+            self.refresh_status()
 
-            def done():
-                if then is not None:
-                    then(err)
-                    return
-                self.last_event_text = ""
-                if err:
-                    messagebox.showwarning("Голоса", err, parent=self.root)
-                else:
-                    self._journal_note("Голос исправлен", f"{wav.name}: реплик {len(idx)} → {name}", "user",
-                                       file=wav.name)
-                    self._voices_changed(wav)
-                self.refresh_status()
-            self._ui_calls.put((done, ()))
-        threading.Thread(target=work, name="voice-fix", daemon=True).start()
+        self._voice_job(lambda emb: voices.reassign_segments(wav, idx, name, emb, profiles), done)
 
     def clip_is_other(self, wav, cluster_id, clip):
         idx = voices.segments_for_clip(wav, cluster_id, clip)
@@ -355,6 +354,9 @@ class VoicesUI:
 
     def build_voices_tab(self, nb):
         """Вкладка с прокруткой: голосов на встрече может быть много."""
+        self._voice_lock = threading.Lock()
+        self._embedder = self._voice_idle_job = None
+        self._voice_users = 0
         self.voices_tab = page = ttk.Frame(nb)
         nb.add(page, text="Голоса")
         bg = ttk.Style(page).lookup("TFrame", "background") or self.pal["bg"]
@@ -380,6 +382,13 @@ class VoicesUI:
                 w = getattr(w, "master", None)
         self.root.bind_all("<MouseWheel>", wheel, add="+")
         self._voice_rows = []
+        self._voices_pending = None
+        page.bind("<Map>", self._show_voices)
+
+    def _show_voices(self, _event=None):
+        if self._voices_pending is not None and self.voices_tab.winfo_ismapped():
+            wav, self._voices_pending = self._voices_pending, None
+            self.render_voices(wav)
 
     def render_voices(self, wav):
         tab = self.voices_body

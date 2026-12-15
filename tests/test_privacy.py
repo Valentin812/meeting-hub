@@ -126,6 +126,23 @@ class FlagTests(unittest.TestCase):
 
 
 class CloudLogTests(unittest.TestCase):
+    def test_service_index_tracks_additions_and_rotation(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = privacy.CloudLog(Path(d) / "log.jsonl")
+            log.add("GigaChat", "m1", "чат")
+            log.add("Канбан", "m2", "итоги")
+            log.add("GigaChat", "m1", "итоги")
+            with mock.patch.object(log, "read", wraps=log.read) as read:
+                self.assertEqual(log.services_for("m1"), ["GigaChat"])
+                self.assertEqual(log.services_for("m2"), ["Канбан"])
+                read.assert_called_once()
+            log.add("CRM", "m1", "итоги")
+            self.assertEqual(log.services_for("m1"), ["GigaChat", "CRM"])
+            log.path.unlink()
+            self.assertEqual(log.services_for("m1"), [])
+            privacy.CloudLog(log.path).add("Канбан", "m1", "итоги")
+            self.assertEqual(log.services_for("m1"), ["Канбан"])
+
     def test_log_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
             lg = privacy.CloudLog(Path(d) / "c.jsonl")
