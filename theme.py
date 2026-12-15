@@ -160,8 +160,8 @@ def ui_scale(widget):
         return 1.0
 
 
-def work_area(widget):
-    """Рабочая область активного монитора без панели задач, в координатах рабочего стола."""
+def work_area(widget, point=None):
+    """Рабочая область без панели задач: у места щелчка либо у активного окна."""
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes as w
@@ -172,11 +172,16 @@ def work_area(widget):
         try:
             user = ctypes.WinDLL("user32")
             user.GetForegroundWindow.restype = w.HWND
-            user.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
-            user.MonitorFromWindow.restype = w.HANDLE
             user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(MonitorInfo)]
-            hwnd = user.GetForegroundWindow() or widget.winfo_id()
-            monitor = user.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if point is not None:
+                user.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
+                user.MonitorFromPoint.restype = w.HANDLE
+                monitor = user.MonitorFromPoint(w.POINT(*point), 2)  # MONITOR_DEFAULTTONEAREST
+            else:
+                user.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+                user.MonitorFromWindow.restype = w.HANDLE
+                hwnd = user.GetForegroundWindow() or widget.winfo_id()
+                monitor = user.MonitorFromWindow(hwnd, 2)
             info = MonitorInfo(ctypes.sizeof(MonitorInfo))
             if monitor and user.GetMonitorInfoW(monitor, ctypes.byref(info)):
                 r = info.work

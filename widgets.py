@@ -728,15 +728,9 @@ def level_images(root, pal):
     return meters
 
 
-def meeting_images(root, pal):
+def icon_factory(root, k):
     """Линейные пиктограммы в одном масштабе. Отступ до текста — часть картинки."""
-    try:
-        from PIL import Image, ImageDraw, ImageTk
-    except ImportError:
-        return (), {}, {}
-    from modern import mix
-    k = theme.ui_scale(root)
-    nav = theme.sidebar_colors(pal)
+    from PIL import Image, ImageDraw, ImageTk
 
     def icon(symbol, color, tile=None, gap=6, size=16):
         im = Image.new("RGBA", (64, 64))
@@ -762,6 +756,36 @@ def meeting_images(root, pal):
             draw.arc((10, 4, 54, 49), 0, 180, fill=color, width=6)
             line(32, 46, 32, 60)
             line(18, 60, 46, 60)
+        elif symbol == "record":
+            draw.ellipse((2, 2, 62, 62), outline=color, width=5)
+            draw.ellipse((17, 17, 47, 47), fill=color)
+        elif symbol == "stop":
+            draw.rounded_rectangle((7, 7, 57, 57), radius=9, fill=color)
+        elif symbol == "open":
+            line(10, 54, 53, 11)
+            line(16, 10, 54, 10, 54, 48)
+        elif symbol == "power":
+            draw.arc((4, 5, 60, 61), -55, 235, fill=color, width=6)
+            line(32, 1, 32, 31)
+        elif symbol == "monitor":
+            draw.rounded_rectangle((2, 6, 62, 47), radius=7, outline=color, width=5)
+            line(32, 46, 32, 58)
+            line(16, 58, 48, 58)
+        elif symbol == "lock":
+            draw.rounded_rectangle((8, 24, 56, 61), radius=8, outline=color, width=5)
+            draw.arc((17, 1, 47, 37), 180, 360, fill=color, width=5)
+            for x in (19, 45):
+                line(x, 18, x, 25)
+            line(32, 37, 32, 48)
+        elif symbol == "copy":
+            draw.rounded_rectangle((19, 19, 60, 60), radius=7, outline=color, width=5)
+            line(11, 44, 5, 44, 5, 5, 44, 5, 44, 11)
+        elif symbol in ("bell", "silent"):
+            draw.arc((11, 6, 53, 50), 180, 360, fill=color, width=5)
+            line(13, 27, 12, 38, 6, 47, 58, 47, 52, 38, 51, 27)
+            draw.arc((24, 47, 40, 62), 0, 180, fill=color, width=5)
+            if symbol == "silent":
+                line(4, 3, 60, 60)
         elif symbol == "people":
             draw.ellipse((9, 6, 34, 31), outline=color, width=6)
             draw.arc((0, 37, 43, 74), 180, 360, fill=color, width=6)
@@ -821,6 +845,16 @@ def meeting_images(root, pal):
         dims = round(box.width * factor), round(box.height * factor)
         return ImageTk.PhotoImage(box.resize(dims, Image.Resampling.LANCZOS), master=root)
 
+    return icon
+
+
+def meeting_images(root, pal):
+    from modern import mix
+    try:
+        icon = icon_factory(root, theme.ui_scale(root))
+    except ImportError:
+        return (), {}, {}
+    nav = theme.sidebar_colors(pal)
     tabs = tuple((icon(name, pal["muted"]), "selected", icon(name, pal["me"]))
                  for name in ("notes", "tasks", "wave", "people", "spark"))
     sections = {}

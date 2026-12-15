@@ -562,6 +562,32 @@ class DictationFlow(unittest.TestCase):
         a.toast.call_args.kwargs["action"][1]()
         a.root.clipboard_append.assert_called_once_with("Не потеряй меня.")
 
+    def test_tray_dictation_keeps_original_field_and_waits_for_menu_to_close(self):
+        a = self.a
+        a._closing = False
+        original = mock.Mock()
+        original.moved.return_value = False
+        self.capture.return_value.start.return_value = mock.Mock(error="", stop=mock.Mock(return_value=self.samples))
+        panel = a._tray_panel = mock.Mock(input_target=original)
+        panel.close.side_effect = lambda: setattr(a, "_tray_panel", None)
+        a.toggle_dictation()
+        panel.close.assert_called_once()
+        self.assertIs(a._dictation_sessions[1]["writer"], original)
+        a._tray_panel = panel
+        a._pump_ui()
+        original.moved.assert_not_called()
+        a._dictation_engine.transcribe.return_value = [{"text": "Первая фраза."}]
+        a._dictation_process(self.samples, 1, "pause")
+        self.finish_job()
+        original.replace.assert_not_called()
+        a.dictation_cap.stop.return_value = np.zeros(4000, np.float32)
+        a.toggle_dictation()
+        panel.after_close()
+        self.finish_job()
+        original.replace.assert_called_once_with(a.root, 0, "Первая фраза. ")
+        self.assertEqual(a._last_dictation, "Первая фраза.")
+        self.writer.replace.assert_not_called()
+
     def test_failed_live_insertion_keeps_complete_dictation_for_explicit_copy(self):
         a = self.a
         self.start()

@@ -77,6 +77,29 @@ class MuteLabelTests(unittest.TestCase):
 
 
 class LeftClickTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt" and tray.available(), "нет меню Windows")
+    def test_both_buttons_show_panel_at_click_and_keep_native_fallback(self):
+        from pystray._util import win32
+
+        def at_pointer(pos):
+            pos._obj.x, pos._obj.y = -590, 840
+
+        panel, native = mock.Mock(), mock.Mock(return_value=7)
+        t = tray.Tray(mock.Mock(), mock.Mock(), mock.Mock(), on_menu=panel)
+        icon = mock.Mock(_message_handlers={win32.WM_NOTIFY: native})
+        self.assertTrue(tray.Tray.left_click_opens_menu(icon, t))
+        click = icon._message_handlers[win32.WM_NOTIFY]
+        with mock.patch.object(win32, "GetCursorPos", at_pointer):
+            for button in (win32.WM_LBUTTONUP, win32.WM_RBUTTONUP):
+                self.assertEqual(click(1, button), 0)
+            self.assertEqual(panel.call_args_list, [mock.call(-590, 840)] * 2)
+            native.assert_not_called()
+            self.assertEqual(click(1, 0x200), 7)  # WM_MOUSEMOVE
+            native.assert_called_once_with(1, 0x200)
+            t.on_menu = None
+            self.assertEqual(click(1, win32.WM_LBUTTONUP), 7)
+            native.assert_called_with(1, win32.WM_RBUTTONUP)
+
     def test_falls_back_safely(self):
         class Fake:
             pass
