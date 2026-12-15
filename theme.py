@@ -160,6 +160,40 @@ def ui_scale(widget):
         return 1.0
 
 
+def work_area(widget):
+    """Рабочая область активного монитора без панели задач, в координатах рабочего стола."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes as w
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("size", w.DWORD), ("screen", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+        try:
+            user = ctypes.WinDLL("user32")
+            user.GetForegroundWindow.restype = w.HWND
+            user.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+            user.MonitorFromWindow.restype = w.HANDLE
+            user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(MonitorInfo)]
+            hwnd = user.GetForegroundWindow() or widget.winfo_id()
+            monitor = user.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+            if monitor and user.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                r = info.work
+                return r.left, r.top, r.right, r.bottom
+        except (AttributeError, OSError):
+            pass
+    return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight() - 48
+
+
+def corner_geometry(area, width, height, margin):
+    """У Tk «-N» — отступ от правого края, а «+-N» — координата монитора слева."""
+    left, top, right, bottom = area
+    width = max(1, min(width, right - left - 2 * margin))
+    height = max(1, min(height, bottom - top - 2 * margin))
+    return f"{width}x{height}+{right - margin - width}+{bottom - margin - height}"
+
+
 def size(widget, w, h):
     """Размер окна «WxH» с учётом масштаба экрана, но не больше самого экрана."""
     k = ui_scale(widget)
@@ -217,6 +251,8 @@ def _configure_ttk(st, pal):
     st.configure("H2.TLabel", font=(f, 14 if kind == "flat" else 13, "bold"))
     st.configure("Muted.TLabel", foreground=pal["muted"])
     st.configure("Small.TLabel", foreground=pal["muted"], font=(f, 9, bold))
+    st.configure("Warning.Small.TLabel", background=pal["pill"]["busy"][0], foreground=pal["pill"]["busy"][1],
+                 font=(f, 9, "bold"), padding=(5, 2))
     st.configure("TSeparator", background=br)
     st.configure("TButton", background=pal["btn"], foreground=tx, bordercolor=brd, lightcolor=light,
                  darkcolor=dark3, borderwidth=thick, relief="raised" if kind == "win95" else "flat",

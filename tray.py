@@ -12,10 +12,18 @@ def available():
         return False
 
 
-def make_image(recording=False, size=64):
+def make_image(recording=False, size=64, muted=False):
     from PIL import Image, ImageDraw
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
+    if recording and muted:
+        # Видно даже на 16 px и при отключённых всплывающих уведомлениях.
+        d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5, fill="#ffb332")
+        d.line((size // 2, size // 4, size // 2, size * 9 // 16), fill="#352400", width=max(2, size // 7))
+        r = max(1, size // 14)
+        x, y = size // 2, size * 3 // 4
+        d.ellipse((x - r, y - r, x + r, y + r), fill="#352400")
+        return img
     # Во время записи значок целиком красный — заметно и на 16 px.
     d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5,
                         fill=(200, 30, 30, 255) if recording else (26, 95, 180, 255))
@@ -58,11 +66,12 @@ class Tray:
     """Колбэки вызываются из потока значка — приложение само переносит их в поток интерфейса."""
 
     def __init__(self, on_open, on_record, on_quit, is_recording=lambda: False, elapsed=lambda: 0.0,
-                 on_mute=lambda: None, is_muted=lambda: False,
+                 on_mute=lambda muted: None, is_muted=lambda: False,
                  on_mute_system=lambda: None, is_system_muted=lambda: False,
                  on_confidential=lambda: None, is_confidential=lambda: False,
                  on_sounds=None, sounds_muted=lambda: False, on_dictate=None,
-                 on_restore=None, in_meeting=lambda: False, on_hold_mic=None, on_copy_dictation=None):
+                 on_restore=None, in_meeting=lambda: False, on_hold_mic=None, on_copy_dictation=None,
+                 on_settings=None, auto_mic=lambda: False, dictation_state=lambda: (False, False, "")):
         self.on_open, self.on_record, self.on_quit = on_open, on_record, on_quit
         self.on_mute, self.is_muted = on_mute, is_muted
         self.on_mute_system, self.is_system_muted = on_mute_system, is_system_muted
@@ -70,6 +79,7 @@ class Tray:
         self.on_sounds, self.sounds_muted = on_sounds, sounds_muted
         self.on_dictate = on_dictate
         self.on_copy_dictation = on_copy_dictation
+        self.on_settings, self.auto_mic, self.dictation_state = on_settings, auto_mic, dictation_state
         self.on_restore, self.in_meeting, self.on_hold_mic = on_restore, in_meeting, on_hold_mic
         self.is_recording = is_recording
         self.elapsed = elapsed
@@ -80,23 +90,21 @@ class Tray:
     @staticmethod
     def rec_label(seconds):
         m = int(seconds // 60)
-        return f"● ИДЁТ ЗАПИСЬ ВСТРЕЧИ · {m // 60}:{m % 60:02d}" if m >= 60 else f"● ИДЁТ ЗАПИСЬ ВСТРЕЧИ · {m} мин"
+        return f"● Запись · {m // 60}:{m % 60:02d}" if m >= 60 else f"● Запись · {m} мин"
 
     @staticmethod
-    def mute_label(muted):
-        return "🎙 Включить мой микрофон в записи" if muted else "🔇 Выключить мой микрофон в записи"
+    def mute_label(muted, auto=False):
+        if muted:
+            return "Включить микрофон"
+        return "Пауза микрофона до речи" if auto else "Выключить микрофон"
 
     @staticmethod
     def sounds_label(muted):
-        return "🔔 Вернуть звуки (Windows и программы)" if muted else "🔕 Заглушить звуки на время записи"
-
-    @staticmethod
-    def confidential_label(on):
-        return "🔓 Снять пометку «Конфиденциально»" if on else "🔒 Эта встреча конфиденциальная"
+        return "Вернуть звуки программ" if muted else "Заглушить звуки программ"
 
     @staticmethod
     def system_label(muted):
-        return "🔊 Снова писать звук компьютера" if muted else "🔇 Не писать звук компьютера (и собеседников)"
+        return "Снова писать звук ПК" if muted else "Не писать звук ПК"
 
     @staticmethod
     def left_click_opens_menu(icon):
@@ -115,32 +123,48 @@ class Tray:
         handlers[win32.WM_NOTIFY] = handler
         return True
 
+    def _menu(self):
+        import pystray
+        item, sep = pystray.MenuItem, pystray.Menu.SEPARATOR
+
+        def commands():
+            rec = self.is_recording()
+            if rec:
+                muted, auto = self.is_muted(), self.auto_mic()
+                state = self.rec_label(self.elapsed()) + (" · без микрофона" if muted else "")
+                yield item(state, None, enabled=False)
+                # Команда открытого меню «Включить» не должна выключить уже вернувшийся микрофон.
+                yield item(self.mute_label(muted, auto), lambda: self.on_mute(not muted))
+                if auto and self.on_hold_mic:
+                    yield item("Выключить до ручного включения", self.on_hold_mic)
+                yield item(self.system_label(self.is_system_muted()), self.on_mute_system)
+                yield item("Конфиденциально", self.on_confidential, checked=lambda _: self.is_confidential())
+                if self.on_sounds:
+                    yield item(self.sounds_label(self.sounds_muted()), self.on_sounds)
+                yield item("■ Остановить запись", self.on_record)
+                yield sep
+            yield item("Открыть Meeting Hub", self.on_open, default=True)
+            if not rec:
+                yield item("● Начать запись", self.on_record)
+            if self.on_dictate:
+                yield sep
+                active, ready, hotkey = self.dictation_state()
+                label = "Завершить диктовку" if active else "Начать диктовку"
+                yield item(label + ("\t" + hotkey if hotkey else ""), self.on_dictate)
+                if ready and self.on_copy_dictation:
+                    yield item("Скопировать диктовку", self.on_copy_dictation)
+            yield sep
+            if self.on_settings:
+                yield item("Настройки…", self.on_settings)
+            if not rec and not self.in_meeting() and self.on_restore:
+                yield item("Вернуть звук и уведомления", self.on_restore)
+            yield sep
+            yield item("Выход", self.on_quit)
+        return pystray.Menu(commands)
+
     def start(self):
         import pystray
-        rec = lambda _i=None: bool(self.is_recording())
-        menu = pystray.Menu(
-            pystray.MenuItem(lambda _i: self.rec_label(self.elapsed()), lambda *_: None, enabled=False, visible=rec),
-            pystray.MenuItem(lambda _i: self.mute_label(self.is_muted()), lambda *_: self.on_mute(), visible=rec),
-            pystray.MenuItem("Выключить микрофон в записи до ручного включения", lambda *_: self.on_hold_mic(),
-                             visible=lambda _i: rec() and self.on_hold_mic is not None),
-            pystray.MenuItem(lambda _i: self.system_label(self.is_system_muted()), lambda *_: self.on_mute_system(),
-                             visible=rec),
-            pystray.MenuItem(lambda _i: self.confidential_label(self.is_confidential()),
-                             lambda *_: self.on_confidential(), visible=rec),
-            pystray.MenuItem(lambda _i: self.sounds_label(self.sounds_muted()), lambda *_: self.on_sounds(),
-                             visible=lambda _i: bool(rec() and self.on_sounds is not None)),
-            pystray.MenuItem("■ Остановить запись", lambda *_: self.on_record(), visible=rec),
-            pystray.MenuItem("Открыть Meeting Hub", lambda *_: self.on_open(), default=True),
-            pystray.MenuItem("🎙 Голосовой ввод (начать / вставить)", lambda *_: self.on_dictate(),
-                             visible=lambda _i: self.on_dictate is not None),
-            pystray.MenuItem("Скопировать последнюю диктовку", lambda *_: self.on_copy_dictation(),
-                             visible=lambda _i: self.on_copy_dictation is not None),
-            pystray.MenuItem("● Начать запись", lambda *_: self.on_record(), visible=lambda _i: not rec()),
-            pystray.MenuItem("Восстановить звук и уведомления", lambda *_: self.on_restore(),
-                             visible=lambda _i: not rec() and not self.in_meeting() and self.on_restore is not None),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Выход", lambda *_: self.on_quit()),
-        )
+        menu = self._menu()
         self.icon = pystray.Icon("MeetingHub", make_image(), "Meeting Hub", menu)
         self.left_menu = self.left_click_opens_menu(self.icon)
         self.icon.run_detached()
@@ -155,16 +179,19 @@ class Tray:
             sys_muted = bool(rec and self.is_system_muted())
             conf = bool(rec and self.is_confidential())
             key = (rec, self.in_meeting(), int(self.elapsed() // 60) if rec else None, muted, sys_muted, conf,
+                   rec and self.auto_mic(), self.dictation_state(),
                    bool(rec and self.on_sounds is not None and self.sounds_muted()))
             if key != self._menu_key:               # меню Windows строится заранее — обновляем при смене
                 self._menu_key = key
                 self.icon.update_menu()
-            if rec != self._recording:
-                self._recording = rec
-                self.icon.icon = make_image(rec)
-            self.icon.title = (("● ИДЁТ ЗАПИСЬ" + (" (микрофон выключен)" if muted else "")
-                                               + (" (звук компьютера не пишется)" if sys_muted else "") + " · " + title)
-                               if rec else title)[:120]
+            if (rec, muted) != self._recording:
+                self._recording = (rec, muted)
+                self.icon.icon = make_image(rec, muted=muted)
+            if muted:
+                title += "\nМикрофон: пауза до речи" if self.auto_mic() else "\nМикрофон выключен"
+            if sys_muted:
+                title += "\nЗвук ПК выключен"
+            self.icon.title = title[:120]
         except Exception:
             pass
 

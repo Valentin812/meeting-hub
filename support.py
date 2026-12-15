@@ -60,6 +60,30 @@ def has_user_data(folder):
     return rec.is_dir() and any(rec.glob("*.wav"))
 
 
+def recycle_recording(wav):
+    """В корзину Windows — новый WAV и его метаданные, без поиска по маске."""
+    import ctypes
+    from ctypes import wintypes as w
+    if os.name != "nt":
+        raise OSError("Корзина Windows недоступна")
+
+    class FileOp(ctypes.Structure):
+        _fields_ = [("hwnd", w.HWND), ("op", w.UINT), ("source", w.LPCWSTR), ("dest", w.LPCWSTR),
+                    ("flags", w.WORD), ("aborted", w.BOOL), ("mapping", w.HANDLE), ("title", w.LPCWSTR)]
+
+    wav = Path(wav).absolute()
+    files = [wav, wav.with_suffix(".json")]
+    if not wav.is_file() or any(p.is_symlink() for p in files):
+        raise OSError("Файл записи недоступен")
+    # FO_DELETE, FOF_ALLOWUNDO, без повторного подтверждения и индикатора.
+    # FOF_WANTNUKEWARNING — если корзина недоступна, не удалять молча навсегда.
+    paths = "\0".join(str(p) for p in files if p.is_file()) + "\0\0"
+    op = FileOp(None, 3, paths, None, 0x0040 | 0x0010 | 0x0004 | 0x0400 | 0x4000)
+    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if result or op.aborted:
+        raise OSError(f"Корзина Windows: операция отменена или недоступна ({result})")
+
+
 def import_from(source, target):
     """Перенести данные старой версии из папки source в папку данных target.
 
