@@ -1,4 +1,4 @@
-"""Возврат микрофона по кнопке текущей конференции. Только чтение, в фоне на время паузы."""
+"""Возврат микрофона при включении в текущей конференции. Только чтение, в фоне на время паузы."""
 import ctypes as c
 import os
 import re
@@ -54,12 +54,18 @@ def _wait(probe, stop, report):
     return False
 
 
-def wait_for_unmute(app, title, stop, report):
+def wait_for_unmute(app, title, stop, report, *, since):
     if os.name == "nt" and app and title:
+        probe = _MicButton(app, title)
+        if app == "yandextelemost.exe":
+            import telemost_mic
+            result = telemost_mic.wait_for_unmute(probe._window, stop, report, since)
+            if result is not None:
+                return result
         ole = c.windll.ole32
         if ole.CoInitializeEx(None, 0) >= 0:
             try:
-                with _MicButton(app, title) as probe:
+                with probe:
                     return _wait(probe, stop, report)
             except OSError:
                 pass

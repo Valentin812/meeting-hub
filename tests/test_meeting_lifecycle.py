@@ -229,7 +229,7 @@ class Lifecycle(unittest.TestCase):
         rec.running = True
         opened = threading.Event()
 
-        def observe(proc, title, stop, report):
+        def observe(proc, title, stop, report, *, since):
             report("off")
             return opened.wait(3)
 
@@ -238,7 +238,7 @@ class Lifecycle(unittest.TestCase):
             fn, args = a._ui_calls.get(timeout=3)
             fn(*args)
             wait = rec.mic_wait
-            watch.assert_called_once_with("chrome.exe", a.detector.candidate.title, wait, mock.ANY)
+            watch.assert_called_once_with("chrome.exe", a.detector.candidate.title, wait, mock.ANY, since=mock.ANY)
             self.assertIn("Жду включения", a.meeting_mic_option()[1])
             self.assertTrue(rec.mic_hold and rec.mic_muted)
             opened.set()
@@ -258,7 +258,7 @@ class Lifecycle(unittest.TestCase):
         rec.running = True
         target = a.meeting_mic_option()[0]
 
-        def unavailable(proc, title, stop, report):
+        def unavailable(proc, title, stop, report, *, since):
             report("unknown")
             return False
 
