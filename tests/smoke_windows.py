@@ -558,6 +558,7 @@ def check_popup(root, win):
 def check_tray_panel(app):
     """Панель работает и с закрытым главным окном, в том числе при смене состояния под курсором."""
     from unittest.mock import patch
+    from meeting_detector import Candidate
     import theme
 
     root, rec = app.root, app.recorder
@@ -565,7 +566,9 @@ def check_tray_panel(app):
     root.update()
     images = set(root.tk.call("image", "names"))
     assert app.tray and app.tray.on_menu
-    with patch.object(theme, "windows_dark", return_value=True), patch.object(rec, "elapsed", return_value=3725) as elapsed:
+    room = Candidate("window+mic", "chrome.exe", "Room test | MRM meet - Google Chrome")
+    with patch.object(app.detector, "candidate", room), patch.object(theme, "windows_dark", return_value=True), \
+            patch.object(rec, "elapsed", return_value=3725) as elapsed:
         app.tray.on_menu(480, 450)
         app.drain_ui_calls()
         root.update()
@@ -580,9 +583,7 @@ def check_tray_panel(app):
         app.refresh_status()
         assert canvas.itemcget("timer", "text") == "01:02:06" and canvas.find_all() == items
 
-        def click(key, before_release=None):
-            x1, y1, x2, y2 = canvas.bbox(menu.rows[key][0])
-            x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        def click_at(x, y, before_release=None):
             canvas.event_generate("<ButtonPress-1>", x=x, y=y)
             if before_release:
                 before_release()
@@ -590,25 +591,69 @@ def check_tray_panel(app):
             root.update()
             assert menu.winfo_ismapped()
 
+        def click(key, before_release=None):
+            x1, y1, x2, y2 = canvas.bbox(menu.rows[key].item)
+            click_at((x1 + x2) // 2, (y1 + y2) // 2, before_release)
+
+        # Промах между крупными кнопками не должен остановить запись или выбрать другую паузу.
+        bottom = menu.rows["record"].bounds[3]
+        for key in ("mic", "meeting_mic", "hold"):
+            left, top, right, end = menu.rows[key].bounds
+            assert end - top >= menu._px(52 if key == "mic" else 42)
+            assert right - left >= canvas.winfo_width() * .9 and top - bottom >= menu._px(6)
+            click_at((left + right) // 2, (bottom + top) // 2)
+            assert app.recorder is rec and not rec.mic_muted
+            bottom = end
+
+        left, top, right, bottom = menu.rows["mic"].bounds
+        screen_y = menu.winfo_rooty() + top
+        inset = menu._px(8)
         click("mic")
         assert rec.mic_muted and not rec.mic_hold
         click("mic", lambda: rec.set_mic_muted(False))
         assert not rec.mic_muted
         click("hold")
         assert rec.mic_muted and rec.mic_hold and "hold" not in menu.rows
-        click("mic")
+        assert menu.winfo_rooty() + menu.rows["mic"].bounds[1] == screen_y
+        click_at(left + inset, top + inset)
         assert not rec.mic_muted and not rec.mic_hold
+        with patch.object(app, "_journal_note"), patch("meeting_mic.wait_for_unmute", return_value=False):
+            click_at(left + inset, menu.rows["meeting_mic"].bounds[3] - inset)
+            wait = rec.mic_wait
+            assert wait and rec.mic_hold and rec.mic_muted
+            items = canvas.find_all()
+            app._meeting_mic_result(rec, wait, "off")
+            assert "Жду включения" in canvas.itemcget("mic_hint", "text")
+            assert canvas.find_all() == items and "Жду включения" in app.substatus.cget("text")
+            assert menu.winfo_rooty() + menu.rows["mic"].bounds[1] == screen_y
+            click_at(right - inset, menu.rows["hold"].bounds[1] + inset)
+            assert wait.is_set() and rec.mic_hold and not rec.mic_wait
+            click_at(right - inset, bottom - inset)
+            assert not rec.mic_muted
         for key, flag in (("system", "system_muted"), ("private", "confidential")):
             click(key)
             assert getattr(rec, flag)
             click(key)
             assert not getattr(rec, flag)
-        menu.event_generate("<Home>")
-        menu.event_generate("<Down>")
-        assert menu.selected == "record"
-        menu.event_generate("<Escape>")
-        root.update()
-        assert app._tray_panel is None and not menu.winfo_exists() and root.state() == "withdrawn"
+        with patch.dict(app.settings, quiet_during_meeting=True):
+            click("hold")
+            assert app._mic_reminder is None
+            menu.event_generate("<Home>")
+            menu.event_generate("<Down>")
+            assert menu.selected == "record"
+            menu.event_generate("<Escape>")
+            root.update()
+            assert app._tray_panel is None and not menu.winfo_exists() and root.state() == "withdrawn"
+            badge = app._mic_reminder
+            assert badge and badge.winfo_ismapped() and badge.attributes("-topmost")
+            assert badge.winfo_width() >= badge.width and badge.winfo_height() >= badge.height
+            left, top, right, bottom = theme.work_area(root, (0, 0))
+            assert left <= badge.winfo_rootx() <= right - badge.width
+            assert top <= badge.winfo_rooty() <= bottom - badge.height
+            app.refresh_status()
+            assert app._mic_reminder is badge
+            app.toggle_mic_mute(muted=False)
+            assert app._mic_reminder is None and not badge.winfo_exists()
         assert not set(root.tk.call("image", "names")) - images
     root.deiconify()
     root.update()
@@ -767,8 +812,10 @@ def check_ui():
             control.invoke()
             assert getattr(app.recorder, flag) == initial
         check_tray_panel(app)
+        app.toggle_mic_mute(hold=True)
+        assert app._mic_reminder is not None
         app.user_action("manual_end")
-        assert app.recorder is None
+        assert app.recorder is None and app._mic_reminder is None
         wait_saved()
 
     def wait_saved(n=0):
