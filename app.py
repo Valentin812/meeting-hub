@@ -56,7 +56,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.25"
+APP_VERSION = "7.45.26"
 
 import support
 from support import app_dir, data_dir
@@ -1863,8 +1863,9 @@ class App(MainWindow):
         rec, cand = target
         if rec is not self.recorder or cand is not self.detector.candidate or self.detector.state != IN_MEETING:
             return
-        self._mic_wait_hint = "Проверяю кнопку микрофона…"
+        self._mic_wait_hint = "Проверяю микрофон встречи…"
         wait = rec.set_mic_muted(True, until_meeting=True)
+        since = time.time()
         self._muted_speech_asked = False
         self.last_event_text = ""
         self._journal_note("Микрофон в записи выключен", "До включения во встрече", "user")
@@ -1874,13 +1875,13 @@ class App(MainWindow):
 
         def work():
             try:
-                opened = meeting_mic.wait_for_unmute(cand.app, cand.title, wait, report)
+                opened = meeting_mic.wait_for_unmute(cand.app, cand.title, wait, report, since=since)
                 # Не ждём, пока Tk разберёт очередь: переключаем дорожку сразу при подтверждении.
                 if (opened and self.recorder is rec and self.detector.candidate is cand
                         and self.detector.state == IN_MEETING and rec.finish_mic_wait(wait, resume=True)):
                     report("resumed")
             except Exception:
-                self.log.exception("Не удалось проверить кнопку микрофона встречи")
+                self.log.exception("Не удалось проверить микрофон встречи")
                 report("unknown")
 
         threading.Thread(target=work, name="meeting-mic", daemon=True).start()
@@ -1893,11 +1894,12 @@ class App(MainWindow):
             self.last_event_text = "Микрофон включён во встрече. Запись голоса возобновлена."
             self._journal_note("Микрофон в записи включён автоматически", "Микрофон включён во встрече", "auto")
         elif rec.mic_wait is wait:
+            self.log.info("Ожидание микрофона встречи: %s", state)
             self._mic_wait_hint = {
                 "off": "Жду включения во встрече",
                 "on": "Во встрече уже включён · включите здесь",
                 "pending": "Микрофон подключается…",
-                "unknown": "Не вижу кнопку встречи · включите здесь",
+                "unknown": "Нет сигнала встречи · включите здесь",
             }[state]
         else:
             return
