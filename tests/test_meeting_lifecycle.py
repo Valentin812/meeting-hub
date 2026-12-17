@@ -219,6 +219,16 @@ class Lifecycle(unittest.TestCase):
         action()
         self.assertTrue(rec.mic_hold and rec.mic_muted)
 
+    def test_zoom_without_title_can_wait_for_toolbar(self):
+        from meeting_detector import Candidate
+        a = self.a
+        a.detector.manual_start()
+        a.recorder = app.rec_mod.AudioRecorder(".")
+        a.detector.candidate = Candidate("app+mic", "zoom.exe", "")
+        self.assertIsNotNone(a.meeting_mic_option()[0])
+        a.detector.candidate = Candidate("browser_mic", "chrome.exe", "")
+        self.assertIsNone(a.meeting_mic_option()[0])
+
     def test_conference_switch_resumes_while_ui_is_busy_and_quiet(self):
         from meeting_detector import Candidate
         a = self.a

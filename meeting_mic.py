@@ -7,8 +7,15 @@ from ctypes import wintypes as w
 from appmute import _call, _guid, _proc_name, _release
 from meeting_detector import BROWSERS, strip_browser_suffix
 
+_ZOOM_BARS = ("ZPToolBarParentWndClass", "ZPFloatToolbarClass")
+_SOUND_LABELS = {
+    "включить звук": "off", "отключить звук": "on",
+    "unmute": "off", "mute": "on",
+    "unmute audio": "off", "mute audio": "on",
+}
 
-def button_state(name, *, jitsi=False):
+
+def button_state(name, *, jitsi=False, zoom_bar=False):
     """Подпись обозначает действие: «Включить микрофон» значит, что сейчас он выключен."""
     label = " ".join(name.casefold().split())
     label = re.sub(r"\s*\((?:(?:ctrl|alt|shift) *\+ *)*[a-zа-я]\)$", "", label)
@@ -18,6 +25,9 @@ def button_state(name, *, jitsi=False):
     if label in ("выключить микрофон", "отключить микрофон", "выключить свой микрофон", "микрофон включен",
                  "микрофон включён", "mute microphone", "turn off microphone", "mute mic", "turn off mic"):
         return "on"
+    # Вне панели звонка Zoom так может называться кнопка звука плеера.
+    if zoom_bar and label in _SOUND_LABELS:
+        return _SOUND_LABELS[label]
     # Неоднозначная подпись при включённом микрофоне именно в MRM meet (Jitsi).
     if jitsi and label == "вкл/выкл звук":
         return "on"
@@ -54,8 +64,12 @@ def _wait(probe, stop, report):
     return False
 
 
+def can_watch(app, title):
+    return bool(app and (title or app == "zoom.exe"))
+
+
 def wait_for_unmute(app, title, stop, report, *, since):
-    if os.name == "nt" and app and title:
+    if os.name == "nt" and can_watch(app, title):
         probe = _MicButton(app, title)
         if app == "yandextelemost.exe":
             import telemost_mic
@@ -99,6 +113,7 @@ class _MicButton:
     def __init__(self, app, title):
         self.app, self.title = app, title
         self.jitsi = any(s in title.casefold() for s in ("| mrm meet", "jitsi meet"))
+        self.zoom_bar = False
         self.user = c.WinDLL("user32")
         self.user.FindWindowExW.restype = w.HWND
         self.window_title = c.create_unicode_buffer(len(title.encode("utf-16-le")) // 2 + 2)
@@ -129,8 +144,31 @@ class _MicButton:
     def __exit__(self, *exc):
         self.close()
 
+    def _windows(self, parent, cls):
+        hwnd = None
+        while hwnd := self.user.FindWindowExW(parent, w.HWND(hwnd), cls, None):
+            yield w.HWND(hwnd)
+
+    def _zoom_bars(self):
+        """У Zoom отдельная панель без заголовка, в том числе при показе экрана."""
+        for cls in _ZOOM_BARS:
+            yield from self._windows(None, cls)
+        for frame in self._windows(None, "VideoFrameWndClass"):
+            yield from self._windows(frame, "ZPToolBarParentWndClass")
+
     def _window(self):
         pid = w.DWORD()
+        if self.app == "zoom.exe" and self.hwnd is None:
+            bars = []
+            for bar in self._zoom_bars():
+                self.user.GetWindowThreadProcessId(bar, c.byref(pid))
+                if self.user.IsWindowVisible(bar) and _proc_name(pid.value) == self.app:
+                    bars.append((bar, pid.value))
+            if len(bars) > 1 or (not bars and not self.title):
+                return False
+            if bars:
+                self.hwnd, self.pid = bars[0]
+                self.zoom_bar = True
         if self.hwnd is None:
             matches = []
             hwnd = None
@@ -142,6 +180,10 @@ class _MicButton:
                 return False
             self.hwnd, self.pid = matches[0]
         self.user.GetWindowThreadProcessId(self.hwnd, c.byref(pid))
+        if self.zoom_bar:
+            cls = c.create_unicode_buffer(64)
+            self.user.GetClassNameW(self.hwnd, cls, len(cls))
+            return pid.value == self.pid and cls.value in _ZOOM_BARS and self.user.IsWindowVisible(self.hwnd)
         self.user.GetWindowTextW(self.hwnd, self.window_title, len(self.window_title))
         return pid.value == self.pid and self.window_title.value == self.title and self.user.IsWindowVisible(self.hwnd)
 
@@ -162,7 +204,7 @@ class _MicButton:
                 item = _ptr()
                 _call(items, 4, (_int, _out), i, c.byref(item))
                 try:
-                    if button_state(_name(item, cached=True), jitsi=self.jitsi) in ("off", "on"):
+                    if button_state(_name(item, cached=True), jitsi=self.jitsi, zoom_bar=self.zoom_bar) in ("off", "on"):
                         if self.button:
                             return False  # несколько подходящих кнопок — не угадываем
                         self.button, item = item, None
@@ -182,7 +224,7 @@ class _MicButton:
                 if self.hwnd:
                     state = "away"
             elif self.button or self._find():
-                current = button_state(_name(self.button), jitsi=self.jitsi)
+                current = button_state(_name(self.button), jitsi=self.jitsi, zoom_bar=self.zoom_bar)
                 if current == "on":
                     enabled = _int()
                     _call(self.button, 28, (c.POINTER(_int),), c.byref(enabled))
