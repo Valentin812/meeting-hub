@@ -41,14 +41,21 @@ class TrayTests(unittest.TestCase):
         t.is_recording = t.is_muted = t.auto_mic = t.is_confidential = lambda: True
         t.dictation_state = lambda: (True, True, "Ctrl+F10")
         t.on_hold_mic = lambda: commands.append("hold")
+        t.meeting_mic = lambda: ("old", "")
+        t.on_meeting_mic = commands.append
         during = {item.text: item for item in menu}
         self.assertTrue(during["Конфиденциально"].checked)
         self.assertIn("Завершить диктовку\tCtrl+F10", during)
         self.assertIn("Скопировать диктовку", during)
         t.is_muted = lambda: False
         during["Включить микрофон"](None)
-        during["Выключить до ручного включения"](None)
-        self.assertEqual(commands, ["settings", False, "hold"])
+        during[tray.MANUAL_PAUSE](None)
+        t.meeting_mic = lambda: ("new", "Жду включения во встрече")
+        during[tray.MEETING_PAUSE](None)
+        self.assertEqual(commands, ["settings", False, "hold", "old"])
+        waiting = {item.text: item for item in menu}
+        self.assertNotIn(tray.MEETING_PAUSE, waiting)
+        self.assertFalse(waiting["Жду включения во встрече"].enabled)
 
     @unittest.skipUnless(HAVE_PIL, "нет Pillow")
     def test_menu_updates_only_on_state_change(self):

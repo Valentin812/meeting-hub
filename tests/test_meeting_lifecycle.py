@@ -219,6 +219,64 @@ class Lifecycle(unittest.TestCase):
         action()
         self.assertTrue(rec.mic_hold and rec.mic_muted)
 
+    def test_conference_switch_resumes_while_ui_is_busy_and_quiet(self):
+        from meeting_detector import Candidate
+        a = self.a
+        a.detector.candidate = Candidate("window+mic", "chrome.exe", "Room | MRM meet - Google Chrome")
+        a.detector.manual_start()
+        a.toast, a._journal_note = mock.Mock(), mock.Mock()
+        rec = a.recorder = app.rec_mod.AudioRecorder(".", auto_unmute_mic=True)
+        rec.running = True
+        opened = threading.Event()
+
+        def observe(proc, title, stop, report):
+            report("off")
+            return opened.wait(3)
+
+        with mock.patch.object(app.meeting_mic, "wait_for_unmute", side_effect=observe) as watch:
+            a.pause_until_meeting_mic(a.meeting_mic_option()[0])
+            fn, args = a._ui_calls.get(timeout=3)
+            fn(*args)
+            wait = rec.mic_wait
+            watch.assert_called_once_with("chrome.exe", a.detector.candidate.title, wait, mock.ANY)
+            self.assertIn("Жду включения", a.meeting_mic_option()[1])
+            self.assertTrue(rec.mic_hold and rec.mic_muted)
+            opened.set()
+            fn, args = a._ui_calls.get(timeout=3)
+            self.assertFalse(rec.mic_hold or rec.mic_muted or rec.mic_wait)
+            fn(*args)
+        self.assertIn("во встрече", a._journal_note.call_args.args[1])
+        a.toast.assert_not_called()
+        self.assertFalse(a._deferred_toasts)
+
+    def test_meeting_end_and_old_menu_cannot_resume_or_mute_manual_recording(self):
+        from meeting_detector import Candidate
+        a = self.a
+        a.detector.candidate = Candidate("window+mic", "chrome.exe", "Meet - abc - Google Chrome")
+        a.detector.manual_start()
+        rec = a.recorder = app.rec_mod.AudioRecorder(".", auto_unmute_mic=True)
+        rec.running = True
+        target = a.meeting_mic_option()[0]
+
+        def unavailable(proc, title, stop, report):
+            report("unknown")
+            return False
+
+        with mock.patch.object(app.meeting_mic, "wait_for_unmute", side_effect=unavailable):
+            a.pause_until_meeting_mic(target)
+            fn, args = a._ui_calls.get(timeout=3)
+            fn(*args)
+            self.assertIn("включите здесь", a.meeting_mic_option()[1])
+            wait = rec.mic_wait
+            a.user_action("manual_end")
+            self.assertTrue(rec.mic_muted and rec.mic_hold and wait.is_set())
+            self.assertFalse(rec.finish_mic_wait(wait, resume=True))
+            a.toggle_mic_mute(muted=False)
+            a.detector.manual_start()
+            self.assertIsNone(a.meeting_mic_option()[0])
+            a.pause_until_meeting_mic(target)
+            self.assertFalse(rec.mic_muted)
+
     def prepare_recordings(self):
         a = self.a
         a.rec_folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -224,6 +224,33 @@ class MicPause(Base):
         expected[RATE // 8:5 * RATE // 8] = 0
         np.testing.assert_array_equal(mic, expected)
 
+    def test_meeting_switch_writes_voice_only_after_confirmed_unmute(self):
+        voice = (.02 * np.sin(np.arange(RATE * 3) * 2 * np.pi * 160 / RATE)).astype("f")
+
+        def watch(rec):
+            waits.append(rec.set_mic_muted(True, until_meeting=True))
+
+        def stale(rec):
+            self.assertTrue(waits[0].is_set())
+            self.assertFalse(rec.finish_mic_wait(waits[0], resume=True))
+
+        def open_mic(rec):
+            self.assertFalse(rec.muted_speech or rec._mic_pending)
+            self.assertTrue(rec.finish_mic_wait(waits[1], resume=True))
+
+        for auto in (True, False):
+            waits = []
+            rec, mic = self.record(voice, auto=auto, actions={
+                0: watch, 2: lambda r: r.set_mic_muted(True, hold=True), 3: stale,
+                4: watch, 5: stale, 6: open_mic, 9: watch})
+            expected = np.zeros_like(mic)
+            audible = slice(RATE * 6 // 4, RATE * 9 // 4)
+            expected[audible] = (voice[audible] * 32767).astype("<i2")
+            np.testing.assert_array_equal(mic, expected)
+            self.assertTrue(waits[2].is_set())
+            self.assertFalse(rec.finish_mic_wait(waits[2], resume=True))
+            self.assertAlmostEqual(rec.meta["mic_muted_sec"], 2.25, delta=.06)
+
     def test_long_pause_is_bounded_and_opt_in_cannot_restore_previous_speech(self):
         now = [0.]
         rec = AudioRecorder(self.dir, clock=lambda: now[0], rate=RATE, auto_unmute_mic=False)

@@ -33,6 +33,7 @@ from logging.handlers import RotatingFileHandler
 from tkinter import simpledialog
 
 import win_signals
+import meeting_mic
 import recorder as rec_mod
 import transcriber as tr_mod
 import report as report_mod
@@ -55,7 +56,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.24"
+APP_VERSION = "7.45.25"
 
 import support
 from support import app_dir, data_dir
@@ -416,6 +417,7 @@ class App(MainWindow):
         self.rec_folder = here / "recordings"
         self.recorder = None
         self.rec_by_meeting = False
+        self._mic_wait_hint = ""
         self.rec_errors_seen = set()
         self._saving_threads = []
         self._catchup_tried = set()
@@ -432,6 +434,7 @@ class App(MainWindow):
         self._last_dictation = ""
         self.tray = None                 # значок в трее создаётся в конце __init__
         self._tray_panel = None
+        self._mic_reminder = None
         self.update_found = None
         self._update_toast = None
         self.wizard = None
@@ -544,6 +547,8 @@ class App(MainWindow):
 
     def apply_decision(self, decision):
         self.last_event_text = f"{decision.time[-8:]} · {decision.event}: {decision.reason}"
+        if decision.new != IN_MEETING and self.recorder is not None and self.recorder.mic_wait is not None:
+            self.recorder.finish_mic_wait(self.recorder.mic_wait)
         if decision.new == IDLE and decision.prev in (IN_MEETING, ENDING):
             try:
                 if self.recorder is not None and self.rec_by_meeting:
@@ -1847,6 +1852,57 @@ class App(MainWindow):
         else:
             self.start_recording("Пользователь начал запись", "user", by_meeting=self.detector.in_meeting)
 
+    def meeting_mic_option(self):
+        """Меню запоминает конкретную запись и окно. Один лишь занятый микрофон не подходит."""
+        rec, cand = self.recorder, self.detector.candidate
+        if rec is None or self.detector.state != IN_MEETING or not cand or not cand.app or not cand.title:
+            return None, ""
+        return (rec, cand), self._mic_wait_hint if rec.mic_wait is not None else ""
+
+    def pause_until_meeting_mic(self, target):
+        rec, cand = target
+        if rec is not self.recorder or cand is not self.detector.candidate or self.detector.state != IN_MEETING:
+            return
+        self._mic_wait_hint = "Проверяю кнопку микрофона…"
+        wait = rec.set_mic_muted(True, until_meeting=True)
+        self._muted_speech_asked = False
+        self.last_event_text = ""
+        self._journal_note("Микрофон в записи выключен", "До включения во встрече", "user")
+
+        def report(state):
+            self._ui_calls.put((self._meeting_mic_result, (rec, wait, state)))
+
+        def work():
+            try:
+                opened = meeting_mic.wait_for_unmute(cand.app, cand.title, wait, report)
+                # Не ждём, пока Tk разберёт очередь: переключаем дорожку сразу при подтверждении.
+                if (opened and self.recorder is rec and self.detector.candidate is cand
+                        and self.detector.state == IN_MEETING and rec.finish_mic_wait(wait, resume=True)):
+                    report("resumed")
+            except Exception:
+                self.log.exception("Не удалось проверить кнопку микрофона встречи")
+                report("unknown")
+
+        threading.Thread(target=work, name="meeting-mic", daemon=True).start()
+        self.refresh_status()
+
+    def _meeting_mic_result(self, rec, wait, state):
+        if self.recorder is not rec:
+            return
+        if state == "resumed" and not rec.mic_muted:
+            self.last_event_text = "Микрофон включён во встрече. Запись голоса возобновлена."
+            self._journal_note("Микрофон в записи включён автоматически", "Микрофон включён во встрече", "auto")
+        elif rec.mic_wait is wait:
+            self._mic_wait_hint = {
+                "off": "Жду включения во встрече",
+                "on": "Во встрече уже включён · включите здесь",
+                "pending": "Микрофон подключается…",
+                "unknown": "Не вижу кнопку встречи · включите здесь",
+            }[state]
+        else:
+            return
+        self.refresh_status()
+
     def toggle_mic_mute(self, hold=False, muted=None):
         """Выключить/включить свой голос в записи (участники вас слышат как обычно)."""
         rec = self.recorder
@@ -2705,6 +2761,8 @@ class App(MainWindow):
                                       auto_mic=lambda: bool(self.recorder and self.recorder.auto_unmute_mic
                                                             and not self.recorder.mic_hold),
                                       on_hold_mic=lambda: put((self.toggle_mic_mute, (True,))),
+                                      meeting_mic=self.meeting_mic_option,
+                                      on_meeting_mic=lambda target: put((self.pause_until_meeting_mic, (target,))),
                                       on_restore=lambda: put((self.restore_all_sounds, ())),
                                       in_meeting=lambda: self.detector.in_meeting,
                                       is_muted=lambda: bool(self.recorder and self.recorder.mic_muted),
@@ -2726,6 +2784,7 @@ class App(MainWindow):
 
     def quit_app(self):
         self._closing = True
+        self._sync_mic_reminder()
         if self._tray_panel is not None:
             self._tray_panel.close(restore=False)
         self._cancel_search()

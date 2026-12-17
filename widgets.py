@@ -751,11 +751,14 @@ def icon_factory(root, k):
             for i, height in enumerate((9, 20, 28, 16, 8)):
                 x = 6 + 13 * i
                 line(x, 32 - height, x, 32 + height)
-        elif symbol == "mic":
+        elif symbol in ("mic", "mic_off"):
             draw.rounded_rectangle((20, 2, 44, 39), radius=12, fill=color)
             draw.arc((10, 4, 54, 49), 0, 180, fill=color, width=6)
             line(32, 46, 32, 60)
             line(18, 60, 46, 60)
+            if symbol == "mic_off":
+                draw.line((5, 5, 59, 59), fill=(0, 0, 0, 0), width=15)
+                line(5, 5, 59, 59)
         elif symbol == "record":
             draw.ellipse((2, 2, 62, 62), outline=color, width=5)
             draw.ellipse((17, 17, 47, 47), fill=color)

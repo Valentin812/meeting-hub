@@ -2,6 +2,11 @@
 """Значок Meeting Hub в области уведомлений Windows (pystray). Без pystray программа работает как раньше."""
 import threading
 
+MEETING_PAUSE = "Пауза до включения во встрече"
+MANUAL_PAUSE = "Пауза до включения в Meeting Hub"
+MIC_ORANGE = "#ff962e"
+MIC_INK = "#351900"
+
 
 def available():
     try:
@@ -18,11 +23,11 @@ def make_image(recording=False, size=64, muted=False):
     d = ImageDraw.Draw(img)
     if recording and muted:
         # Видно даже на 16 px и при отключённых всплывающих уведомлениях.
-        d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5, fill="#ffb332")
-        d.line((size // 2, size // 4, size // 2, size * 9 // 16), fill="#352400", width=max(2, size // 7))
+        d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5, fill=MIC_ORANGE)
+        d.line((size // 2, size // 4, size // 2, size * 9 // 16), fill=MIC_INK, width=max(2, size // 7))
         r = max(1, size // 14)
         x, y = size // 2, size * 3 // 4
-        d.ellipse((x - r, y - r, x + r, y + r), fill="#352400")
+        d.ellipse((x - r, y - r, x + r, y + r), fill=MIC_INK)
         return img
     # Во время записи значок целиком красный — заметно и на 16 px.
     d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5,
@@ -72,7 +77,7 @@ class Tray:
                  on_sounds=None, sounds_muted=lambda: False, on_dictate=None,
                  on_restore=None, in_meeting=lambda: False, on_hold_mic=None, on_copy_dictation=None,
                  on_settings=None, auto_mic=lambda: False, dictation_state=lambda: (False, False, ""),
-                 on_menu=None):
+                 on_menu=None, meeting_mic=lambda: (None, ""), on_meeting_mic=None):
         self.on_open, self.on_record, self.on_quit = on_open, on_record, on_quit
         self.on_mute, self.is_muted = on_mute, is_muted
         self.on_mute_system, self.is_system_muted = on_mute_system, is_system_muted
@@ -82,6 +87,7 @@ class Tray:
         self.on_copy_dictation = on_copy_dictation
         self.on_settings, self.auto_mic, self.dictation_state = on_settings, auto_mic, dictation_state
         self.on_menu = on_menu
+        self.meeting_mic, self.on_meeting_mic = meeting_mic, on_meeting_mic
         self.on_restore, self.in_meeting, self.on_hold_mic = on_restore, in_meeting, on_hold_mic
         self.is_recording = is_recording
         self.elapsed = elapsed
@@ -147,8 +153,13 @@ class Tray:
                 yield item(state, None, enabled=False)
                 # Команда открытого меню «Включить» не должна выключить уже вернувшийся микрофон.
                 yield item(self.mute_label(muted, auto), lambda: self.on_mute(not muted))
-                if auto and self.on_hold_mic:
-                    yield item("Выключить до ручного включения", self.on_hold_mic)
+                target, hint = self.meeting_mic()
+                if hint:
+                    yield item(hint, None, enabled=False)
+                elif target and self.on_meeting_mic:
+                    yield item(MEETING_PAUSE, lambda: self.on_meeting_mic(target))
+                if (auto or hint) and self.on_hold_mic:
+                    yield item(MANUAL_PAUSE, self.on_hold_mic)
                 yield item(self.system_label(self.is_system_muted()), self.on_mute_system)
                 yield item("Конфиденциально", self.on_confidential, checked=lambda _: self.is_confidential())
                 if self.on_sounds:
@@ -190,8 +201,9 @@ class Tray:
             muted = bool(rec and self.is_muted())
             sys_muted = bool(rec and self.is_system_muted())
             conf = bool(rec and self.is_confidential())
+            option = self.meeting_mic() if rec else (None, "")
             key = (rec, self.in_meeting(), int(self.elapsed() // 60) if rec else None, muted, sys_muted, conf,
-                   rec and self.auto_mic(), self.dictation_state(),
+                   rec and self.auto_mic(), option, self.dictation_state(),
                    bool(rec and self.on_sounds is not None and self.sounds_muted()))
             if key != self._menu_key:               # меню Windows строится заранее — обновляем при смене
                 self._menu_key = key
@@ -199,7 +211,9 @@ class Tray:
             if (rec, muted) != self._recording:
                 self._recording = (rec, muted)
                 self.icon.icon = make_image(rec, muted=muted)
-            if muted:
+            if muted and option[1]:
+                title += "\nМикрофон выключен · " + option[1]
+            elif muted:
                 title += "\nМикрофон: пауза до речи" if self.auto_mic() else "\nМикрофон выключен"
             if sys_muted:
                 title += "\nЗвук ПК выключен"

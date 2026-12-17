@@ -1668,8 +1668,10 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 sub = " · ".join(filter(None, (self.detector.active_reason, sub)))
             paused = self.recorder is not None and self.recorder.mic_muted
             if paused:
-                if self.recorder.mic_hold:
-                    sub = "Микрофон выключен до ручного включения."
+                if self.recorder.mic_wait is not None:
+                    sub = "Голос не записывается. " + self._mic_wait_hint
+                elif self.recorder.mic_hold:
+                    sub = "Микрофон выключен до ручного включения в Meeting Hub."
                 elif self.recorder.auto_unmute_mic:
                     sub = "Микрофон на паузе. Запись голоса возобновится при речи."
                 elif self._muted_speech_asked:
@@ -1699,9 +1701,27 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self.tray.update("Meeting Hub · " + tip)
                 if self._tray_panel is not None:
                     self._tray_panel.refresh()
+            self._sync_mic_reminder()
         except tk.TclError:
             pass
         self.check_recording_health()
+
+    def _sync_mic_reminder(self):
+        # В открытой панели уже есть оранжевая метка. Вне панели показываем её и в тихом режиме.
+        area = None
+        if not self._closing and self._tray_panel is None and self.recorder is not None and self.recorder.mic_muted:
+            area = theme.work_area(self.root, (0, 0))  # основной монитор Windows с областью уведомлений
+        if self._mic_reminder is not None and self._mic_reminder.area != area:
+            self._mic_reminder.destroy()
+            self._mic_reminder = None
+        if area is None:
+            return
+        if self._mic_reminder is None:
+            from ui_tray import MicReminder
+            self._mic_reminder = MicReminder(self.root, area)
+            self._mic_reminder.show()
+        else:
+            self._mic_reminder.place_near_clock()
 
     def _update_levels(self):
         """Показываем уровень у соответствующего источника. Проблемы — отдельной строкой."""
@@ -1900,7 +1920,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         a_mic = tk.BooleanVar(value=bool(s.get("auto_unmute_mic", True)))
         ttk.Checkbutton(p, text="Возобновлять запись микрофона при речи", variable=a_mic).pack(anchor="w")
         hint(p, "После паузы запись вернётся с начала фразы. Может сработать и на чужой голос рядом. "
-                "Чтобы запретить автовключение, в меню у часов выберите «Выключить до ручного включения».")
+                "В меню у часов можно поставить паузу до включения микрофона во встрече или в Meeting Hub.")
         q_meet = tk.BooleanVar(value=bool(s.get("quiet_during_meeting", True)))
         ttk.Checkbutton(p, text="Во время встречи не показывать всплывающие окна и уведомления", variable=q_meet).pack(
             anchor="w")

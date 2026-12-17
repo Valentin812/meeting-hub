@@ -556,6 +556,7 @@ class AudioRecorder:
         self.soften_mic = soften_mic
         self.auto_unmute_mic = auto_unmute_mic
         self.mic_hold = False
+        self.mic_wait = None            # сигнал отмены конкретной паузы до включения во встрече
         self._mic_lock = threading.Lock()
         self._mic_pending = []
         self._muted_talk = 0
@@ -651,20 +652,39 @@ class AudioRecorder:
         self._mic_pending.clear()
         self._muted_talk = 0
 
-    def set_mic_muted(self, value, *, hold=False):
-        """hold — явный запрет автовключения до ручного возврата микрофона."""
+    def set_mic_muted(self, value, *, hold=False, until_meeting=False):
+        """Для обеих ручных пауз голос и буфер до начала фразы отключены."""
         with self._mic_lock:
-            if self.mic_muted == value and self.mic_hold == bool(value and hold):
-                return
-            self._discard_mic_pause()
-            self._mic_opened = self.mic_muted and not value
-            now = self.clock()
-            # Не отрезать конец слова перед паузой. Если за один блок режим
-            # сменился дважды, до последнего нажатия гарантируем тишину.
-            self._mic_boundary = now, not self.mic_muted and self._mic_boundary is None
-            self._set_muted("mic", value, now)
-            self.mic_hold = bool(value and hold)
-            self.muted_speech = False
+            if self.mic_wait is not None:
+                self.mic_wait.set()
+            self.mic_wait = threading.Event() if value and until_meeting else None
+            self._switch_mic(value, hold or until_meeting)
+            return self.mic_wait
+
+    def finish_mic_wait(self, wait, *, resume=False):
+        """Старое событие из окна встречи не может снять следующую ручную паузу."""
+        with self._mic_lock:
+            if wait is None or self.mic_wait is not wait:
+                return False
+            wait.set()
+            self.mic_wait = None
+            if resume and self.running:
+                self._switch_mic(False, False)
+                return True
+            return False
+
+    def _switch_mic(self, value, hold):
+        if self.mic_muted == value and self.mic_hold == bool(value and hold):
+            return
+        self._discard_mic_pause()
+        self._mic_opened = self.mic_muted and not value
+        now = self.clock()
+        # Не отрезать конец слова перед паузой. Если за один блок режим
+        # сменился дважды, до последнего нажатия гарантируем тишину.
+        self._mic_boundary = now, not self.mic_muted and self._mic_boundary is None
+        self._set_muted("mic", value, now)
+        self.mic_hold = bool(value and hold)
+        self.muted_speech = False
 
     def set_auto_unmute(self, enabled):
         with self._mic_lock:
@@ -864,6 +884,8 @@ class AudioRecorder:
             self._stopped_at = self.clock()
             self.running = False
             self._stop_requested.set()
+            if self.mic_wait is not None:
+                self.finish_mic_wait(self.mic_wait)
 
     def stop(self, cut_at=None):
         """Остановить и сохранить запись. cut_at — время, после которого звук не нужен.

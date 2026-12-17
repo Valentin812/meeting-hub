@@ -25,6 +25,27 @@ class Helpers(unittest.TestCase):
         self.assertEqual(menu_geometry((20, 520), area, 330, 400, 8), "330x400+-338+112")
         self.assertEqual(menu_geometry((220, 360), (40, 20, 360, 340), 350, 460, 8), "304x304+48+28")
 
+    def test_mic_reminder_yields_to_popups_and_returns_to_clock(self):
+        from ui_tray import MicReminder
+        area = (0, 0, 1000, 700)
+        popup = mock.Mock(spec=ui_main.widgets.CornerPopup, _area=area)
+        popup.winfo_rootx.return_value, popup.winfo_rooty.return_value = 660, 540
+        popup.winfo_ismapped.return_value = True
+        badge = SimpleNamespace(master=SimpleNamespace(children={"popup": popup}), area=area,
+                                width=250, height=34, margin=8, position=None, geometry=mock.Mock())
+        MicReminder.place_near_clock(badge)
+        MicReminder.place_near_clock(badge)
+        badge.geometry.assert_called_once_with("250x34+742+498")
+        popup.winfo_ismapped.return_value = False
+        MicReminder.place_near_clock(badge)
+        badge.geometry.assert_called_with("250x34+742+658")
+        badge.area = (0, 40, 1000, 700)
+        MicReminder.place_near_clock(badge)
+        badge.geometry.assert_called_with("250x34+742+48")
+        badge.area = (40, 0, 1000, 700)
+        MicReminder.place_near_clock(badge)
+        badge.geometry.assert_called_with("250x34+48+658")
+
     def test_day_label(self):
         today = date(2026, 10, 26)
         self.assertEqual(ui_main.day_label("20261026_100500", today), "Сегодня")
