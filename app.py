@@ -56,7 +56,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.26"
+APP_VERSION = "7.45.27"
 
 import support
 from support import app_dir, data_dir
@@ -1853,9 +1853,9 @@ class App(MainWindow):
             self.start_recording("Пользователь начал запись", "user", by_meeting=self.detector.in_meeting)
 
     def meeting_mic_option(self):
-        """Меню запоминает конкретную запись и окно. Один лишь занятый микрофон не подходит."""
+        """Меню запоминает запись и встречу. У Zoom панель звонка может быть без заголовка."""
         rec, cand = self.recorder, self.detector.candidate
-        if rec is None or self.detector.state != IN_MEETING or not cand or not cand.app or not cand.title:
+        if rec is None or self.detector.state != IN_MEETING or not cand or not meeting_mic.can_watch(cand.app, cand.title):
             return None, ""
         return (rec, cand), self._mic_wait_hint if rec.mic_wait is not None else ""
 

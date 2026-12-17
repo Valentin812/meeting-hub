@@ -17,6 +17,40 @@ class MeetingMic(unittest.TestCase):
                      "Mute everyone", "Unmute", "Включить микрофон у всех", ""):
             self.assertEqual(mic.button_state(name), "unknown")
 
+    def test_zoom_toolbar_sound_labels(self):
+        for off, on in (("Включить звук", "Отключить звук"),
+                        ("Включить звук (Alt+A)", "Отключить звук (Alt+A)"),
+                        ("Unmute", "Mute"), ("Unmute audio", "Mute audio")):
+            self.assertEqual(mic.button_state(off, zoom_bar=True), "off")
+            self.assertEqual(mic.button_state(on, zoom_bar=True), "on")
+        # В браузере так может называться кнопка звука плеера, а не микрофона.
+        for name in ("Включить звук", "Mute", "Unmute audio"):
+            self.assertEqual(mic.button_state(name), "unknown")
+        for name in ("Mute everyone", "Отключить звук участника", "Unmute speaker"):
+            self.assertEqual(mic.button_state(name, zoom_bar=True), "unknown")
+
+    def test_zoom_binds_one_toolbar_without_title_and_rechecks_identity(self):
+        with mock.patch.object(mic.c, "WinDLL", create=True), mock.patch.object(mic, "_proc_name") as proc:
+            probe = mic._MicButton("zoom.exe", "")
+            pid = 123
+            probe.user.GetWindowThreadProcessId.side_effect = lambda hwnd, out: setattr(out._obj, "value", pid)
+            probe.user.GetClassNameW.side_effect = lambda hwnd, buf, size: setattr(buf, "value", mic._ZOOM_BARS[0])
+            probe.user.IsWindowVisible.return_value = True
+            probe._zoom_bars = mock.Mock(return_value=[1, 2])
+            proc.return_value = "zoom.exe"
+            self.assertFalse(probe._window())
+            probe._zoom_bars.return_value = [1]
+            proc.return_value = "other.exe"
+            self.assertFalse(probe._window())
+            proc.return_value = "zoom.exe"
+            self.assertTrue(probe._window())
+            self.assertTrue(probe.zoom_bar)
+            probe.user.IsWindowVisible.return_value = False
+            self.assertFalse(probe._window())
+            probe.user.IsWindowVisible.return_value = True
+            pid = 456
+            self.assertFalse(probe._window())
+
     def watch(self, states):
         probe, stop, reports = mock.Mock(), mock.Mock(), []
         probe.read.side_effect = states
