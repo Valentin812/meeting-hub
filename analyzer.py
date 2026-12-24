@@ -98,13 +98,14 @@ def ollama_chat(model, system, user, cancel_event=None, num_ctx=8192):
 
 
 def parse_json(content):
+    # strict=False: модели иногда ставят перенос строки или табуляцию прямо внутри строки JSON.
     try:
-        data = json.loads(content)
+        data = json.loads(content, strict=False)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", content, re.S)
         if not match:
             raise ValueError("Модель вернула ответ, который не удалось прочитать как JSON.")
-        data = json.loads(match.group(0))
+        data = json.loads(match.group(0), strict=False)
     if not isinstance(data, dict):
         raise ValueError("Модель вернула не объект JSON.")
     return data
