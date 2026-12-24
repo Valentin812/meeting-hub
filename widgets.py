@@ -859,7 +859,7 @@ def meeting_images(root, pal):
         return (), {}, {}
     nav = theme.sidebar_colors(pal)
     tabs = tuple((icon(name, pal["muted"]), "selected", icon(name, pal["me"]))
-                 for name in ("notes", "tasks", "wave", "people", "spark"))
+                 for name in ("notes", "tasks", "notes", "wave", "people", "spark"))
     sections = {}
     for symbol, kind in (("notes", "meet"), ("decision", "ok"), ("question", "busy"), ("review", "rec")):
         bg, ink = pal["pill"][kind]

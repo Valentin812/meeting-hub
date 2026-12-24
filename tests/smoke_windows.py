@@ -389,12 +389,23 @@ def check_reading(app):
     summary = recording.with_suffix(".summary.json")
     data = json.loads(summary.read_text(encoding="utf-8"))
     data["tasks"][1]["evidence"] = "собрать вопросы"
+    data["topics"] = [{"start": 11, "end": 24, "title": "Выпуск новой версии",
+                       "summary": "Сборка готова, предложили выпустить её в пятницу.",
+                       "evidence": "По релизу: сборка готова, все проверки зелёные."}]
     summary.write_text(json.dumps(data), encoding="utf-8")
     app.refresh_records()
     app.records_tree.select(str(recording), notify=True)
     app.detail_nb.select(app.sum_text.master)
     root.update()
     assert app.selected == recording and app.pbar.winfo_ismapped()
+    assert app.topic_tree.item("0", "values")[:2] == ("0:11–0:24", "Выпуск новой версии")
+    assert "все проверки зелёные" in app.topic_evidence.cget("text")
+    with patch.object(app, "play_from") as play:
+        app._play_topic()
+        play.assert_called_once_with(11.0)
+        assert app.detail_nb.select() == str(tr.master)
+    app.detail_nb.select(app.sum_text.master)
+    root.update()
     # По команде копирования текст доступен и без открытия вкладки.
     with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as put:
         app.more_menu.invoke("Копировать расшифровку")

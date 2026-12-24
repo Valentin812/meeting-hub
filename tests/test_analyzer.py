@@ -93,6 +93,81 @@ class Analyze(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(r["summary"], ["итог"])
 
+    def test_topic_intervals_require_valid_times_and_verbatim_evidence(self):
+        transcript = ("[00:03:04] Вы: Реестр услуг обсуждаем сегодня.\n"
+                      "[00:03:16] Собеседники: Тридцать тысяч операций по регистрации.\n"
+                      "[00:03:30] Вы: Перейдём к следующему вопросу.")
+
+        def llm(_system, _user):
+            return {"summary": ["Обсудили реестр услуг."], "topics": [
+                {"start": "00:03:04", "end": "00:03:16", "title": "Реестр услуг",
+                 "summary": "Обсудили объём операций.", "evidence": "Реестр услуг обсуждаем сегодня"},
+                {"start": "00:03:04", "end": "00:03:16", "title": "Выдуманная тема",
+                 "summary": "Нет подтверждения.", "evidence": "Сроки утвердили окончательно"},
+                {"start": "00:03:05", "end": "00:03:16", "title": "Неточная отметка",
+                 "summary": "Не совпадает с расшифровкой.", "evidence": "Реестр услуг обсуждаем сегодня"},
+            ]}
+
+        result = analyzer.analyze_transcript(transcript, llm)
+        self.assertEqual(result["topics"], [{
+            "start": 184, "end": 196, "title": "Реестр услуг",
+            "summary": "Обсудили объём операций.", "evidence": "Реестр услуг обсуждаем сегодня",
+        }])
+
+    def test_topic_duplicates_from_overlapping_chunks_are_joined(self):
+        part = {"topics": [{"start": "00:01:00", "end": "00:02:00", "title": "Бюджет",
+                            "summary": "Обсудили бюджет компании.", "evidence": "Бюджет компании обсуждаем."}]}
+        chunks = [
+            "[00:01:00] Вы: Бюджет компании обсуждаем.\n[00:02:00] Вы: Распределение бюджета.",
+            "[00:01:00] Вы: Бюджет компании обсуждаем.\n[00:02:00] Вы: Распределение бюджета.",
+        ]
+        topics = analyzer._topics_from_parts([part, part], chunks)
+        self.assertEqual(len(topics), 1)
+        self.assertEqual((topics[0]["start"], topics[0]["end"]), (60, 120))
+
+    def test_topic_quote_drops_speaker_and_keeps_verbatim_words_only(self):
+        chunk = ("[00:00:10] Собеседник: Если мы внедрим автозадаток, то сделки пойдут быстрее и без задержек "
+                 "по оплате в банке.\n[00:02:00] Вы: Дальше про мотивацию.")
+        part = {"topics": [
+            {"start": "00:00:10", "end": "00:02:00", "title": "Автозадаток", "summary": "Обсудили автозадаток.",
+             "evidence": "Собеседник: Если мы внедрим автозадаток, то сделки пойдут быстрее и без задержек "
+                         "по оплате в банке. А ещё мы всё утвердили"},
+            {"start": "00:00:10", "end": "00:02:00", "title": "Выдумка", "summary": "Нет в тексте.",
+             "evidence": "Собеседник: решили закрыть отдел до конца года"},
+        ]}
+        topics = analyzer._topics_from_parts([part], [chunk])
+        self.assertEqual([t["title"] for t in topics], ["Автозадаток"])
+        quote = topics[0]["evidence"]
+        self.assertFalse(quote.startswith("Собеседник"))
+        self.assertLessEqual(len(quote.split()), analyzer.TOPIC_QUOTE_WORDS)
+        self.assertIn(analyzer._norm(quote), analyzer._norm(chunk))
+
+    def test_topic_without_quote_uses_first_line_and_overlap_is_trimmed(self):
+        first = "[00:00:00] Вы: Начнём с бюджета на следующий квартал.\n[00:05:00] Вы: Переходим к найму."
+        second = "[00:05:00] Вы: Переходим к найму.\n[00:09:00] Собеседник: Нужны два юриста к марту."
+        parts = [{"topics": [{"start": "00:00:00", "end": "00:09:00", "title": "Бюджет", "summary": "Про бюджет."}]},
+                 {"topics": [{"start": "00:05:00", "end": "00:09:00", "title": "Найм", "summary": "Про найм.",
+                              "evidence": None}]}]
+        topics = analyzer._topics_from_parts(parts, [first + "\n[00:09:00] Вы: конец.", second])
+        self.assertEqual([(t["title"], t["start"], t["end"], t["evidence"]) for t in topics],
+                         [("Бюджет", 0, 300, "Начнём с бюджета на следующий квартал."),
+                          ("Найм", 300, 540, "Переходим к найму.")])
+
+    def test_short_topic_fragment_joins_previous_topic(self):
+        chunk = "\n".join(f"[00:{m:02d}:{s:02d}] Вы: Реплика номер {m} {s} про обсуждение сделки."
+                          for m, s in ((0, 0), (3, 0), (3, 20), (6, 0)))
+        part = {"topics": [
+            {"start": "00:00:00", "end": "00:03:00", "title": "Сделки", "summary": "Про сделки.",
+             "evidence": "Реплика номер 0 0 про обсуждение сделки"},
+            {"start": "00:03:00", "end": "00:03:20", "title": "Обрывок", "summary": "Короткий кусок.",
+             "evidence": "Реплика номер 3 0 про обсуждение сделки"},
+            {"start": "00:03:20", "end": "00:06:00", "title": "Итоги", "summary": "Подвели итоги.",
+             "evidence": "Реплика номер 3 20 про обсуждение сделки"},
+        ]}
+        topics = analyzer._topics_from_parts([part], [chunk])
+        self.assertEqual([(t["title"], t["start"], t["end"]) for t in topics],
+                         [("Сделки", 0, 200), ("Итоги", 200, 360)])
+
     def test_long_runs_per_chunk_then_merges_summary(self):
         seen = []
 
