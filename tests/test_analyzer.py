@@ -200,6 +200,10 @@ class Analyze(unittest.TestCase):
 
     def test_parse_json_with_noise(self):
         self.assertEqual(analyzer.parse_json('Вот: {"a": 1} конец'), {"a": 1})
+        # GigaChat иногда переносит строку прямо внутри цитаты.
+        self.assertEqual(analyzer.parse_json('{"summary": ["первая\nвторая\tчасть"]}'),
+                         {"summary": ["первая\nвторая\tчасть"]})
+        self.assertEqual(analyzer.parse_json('```json\n{"a": "x\ny"}\n```'), {"a": "x\ny"})
         with self.assertRaises(ValueError):
             analyzer.parse_json("совсем не json")
 

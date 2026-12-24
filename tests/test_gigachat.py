@@ -34,6 +34,12 @@ class Giga(BaseHTTPRequestHandler):
             Giga.mode = "ok"
         if Giga.mode == "fail":
             return self._json(402, {"message": "Payment Required"})
+        if Giga.mode.startswith("garbled"):                   # garbled1: один нечитаемый ответ, потом обычный
+            left = int(Giga.mode[7:] or 99)
+            if left > 0:
+                Giga.mode = "garbled" + str(left - 1) if left < 99 else Giga.mode
+                return self._json(200, {"choices": [{"message": {"content": "не JSON"}}]})
+            Giga.mode = "ok"
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -183,6 +189,24 @@ class RouterTests(unittest.TestCase):
         finally:
             gigachat.analyzer.ollama_chat = orig
         self.assertEqual(calls, ["qwen", "qwen"])
+
+    def test_unreadable_answer_is_retried_without_cloud_pause(self):
+        notes, calls = [], []
+        r = gigachat.LlmRouter("qwen", self.client, notify=notes.append, clock=lambda: 1000.0)
+        orig = gigachat.analyzer.ollama_chat
+        gigachat.analyzer.ollama_chat = lambda model, s, u, c=None: calls.append(model) or {"summary": ["local"]}
+        try:
+            Giga.mode = "garbled1"
+            self.assertEqual(r.chat_json("s", "u")["summary"], ["Итог"])
+            self.assertEqual((notes, calls, len(Giga.seen)), ([], [], 2))
+            Giga.mode = "garbled"                              # стабильно плохой ответ: одна часть уходит локально
+            self.assertEqual(r.chat_json("s", "u")["summary"], ["local"])
+            self.assertEqual((len(notes), calls), (1, ["qwen"]))
+            Giga.mode = "ok"                                   # следующая часть снова идёт в GigaChat
+            self.assertEqual(r.chat_json("s", "u")["summary"], ["Итог"])
+            self.assertEqual(calls, ["qwen"])
+        finally:
+            gigachat.analyzer.ollama_chat = orig
 
     def test_no_client_goes_local(self):
         calls = []

@@ -20,6 +20,7 @@ PROXY_URL = "https://swprtuowqpuwgthigweq.supabase.co/functions/v1/giga-proxy"
 MODELS = ("GigaChat-2-Pro", "GigaChat-2", "GigaChat-2-Max")
 DEFAULT_MODEL = MODELS[0]
 COOLDOWN_SEC = 600
+BAD_ANSWER_TRIES = 2      # попыток GigaChat, если ответ не читается как JSON
 RETRY_DELAYS = (3, 8, 20)           # секунды: при «слишком много запросов» ждём и повторяем, а не сдаёмся
 _QUEUE = threading.Lock()           # одна генерация за раз: у бесплатного тарифа один поток
 
@@ -174,7 +175,10 @@ class LlmRouter:
 
     def chat_json(self, system, user, cancel_event=None, meeting=None, local_only=False):
         """Для итогов: словарь из ответа модели. local_only — закрытая встреча: только локальная модель."""
-        if self._cloud_ready(local_only):
+        # Нечитаемый ответ — не сбой сервиса: спрашиваем GigaChat ещё раз и не включаем паузу облака.
+        for attempt in range(BAD_ANSWER_TRIES):
+            if not self._cloud_ready(local_only):
+                break
             masker = privacy.Masker() if self.mask else None
             sent = masker.mask(user) if masker else user
             ok, error = True, ""
@@ -188,9 +192,16 @@ class LlmRouter:
             except analyzer.Cancelled:
                 ok = False
                 raise
-            except (GigaError, ValueError, OSError, KeyError, TypeError) as e:
+            except (ValueError, KeyError, TypeError) as e:
+                ok, error = False, str(e)
+                if attempt + 1 == BAD_ANSWER_TRIES:
+                    self.fallback_reason = error
+                    if self.notify:
+                        self.notify(error)
+            except (GigaError, OSError) as e:
                 ok, error = False, str(e)
                 self._failed(error)
+                break
             finally:
                 self._log(meeting, "итоги", len(system) + len(sent), masker.count if masker else 0, ok, error)
         self.name = "ollama (запасной)" if self.client is not None and not local_only else "ollama"
