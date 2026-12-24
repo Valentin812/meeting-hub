@@ -31,6 +31,8 @@ SYSTEM_PROMPT = """Ты — помощник по протоколировани
  "decisions": [{"text":"...", "evidence":"дословный короткий фрагмент"}],
  "tasks": [{"task":"...", "owner":"", "deadline":"", "evidence":"дословный короткий фрагмент", "confidence":"high|medium|low"}],
  "open_questions": [{"question":"...", "evidence":"дословный короткий фрагмент"}],
+ "topics": [{"start":"HH:MM:SS", "end":"HH:MM:SS", "title":"короткая тема",
+             "summary":"что именно обсуждали", "evidence":"дословная фраза из этой темы"}],
  "uncertain_fragments": [{"text":"...", "reason":"..."}]
 }
 Не превращай предложение или обсуждение в решение, если согласие не выражено явно.
@@ -41,6 +43,7 @@ SYSTEM_PROMPT = """Ты — помощник по протоколировани
 Не дублируй одну и ту же фразу в decisions и tasks без отдельного явного основания.
 В evidence приводи только короткую цитату, реально присутствующую в расшифровке.
 Для каждой задачи скопируй в evidence дословную фразу с поручением из одной реплики, без времени и имени говорящего.
+Разбей расшифровку этой части на 1–6 тематических интервалов (если тем несколько), без пропусков от начала до конца части; тема короче минуты допустима только если вся часть короткая. start и end должны точно совпадать с метками времени в квадратных скобках этой расшифровки; start меньше end. В evidence скопируй дословно 5–15 слов подряд из одной реплики интервала, без времени и имени говорящего. Не добавляй тему, если не можешь подтвердить её цитатой.
 """
 
 MERGE_PROMPT = """Ты — помощник по протоколированию встреч на русском языке.
@@ -49,6 +52,13 @@ MERGE_PROMPT = """Ты — помощник по протоколировани�
 Также придумай название встречи по сути (3–7 слов, без кавычек и точки) и описание в 1–2 предложения.
 Верни строго JSON без markdown: {"title": "...", "description": "...", "summary": ["..."]}
 """
+
+_TOPIC_TIME = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]", re.M)
+_CLOCK = re.compile(r"^(\d{2}):([0-5]\d):([0-5]\d)$")
+_SPEAKER = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]\s*([^:\n]{1,40}):", re.M)
+_LINE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s*[^:\n]{1,40}:\s*(.+)$")
+SHORT_TOPIC = 60          # секунд: более короткий обрывок присоединяется к предыдущей теме
+TOPIC_QUOTE_WORDS = 15
 
 
 class Cancelled(InterruptedError):
@@ -246,7 +256,7 @@ def clean_description(text, limit=260):
 
 
 def merge_results(parts):
-    out = {"title": "", "description": "", "summary": [], **{k: [] for k in LISTS}}
+    out = {"title": "", "description": "", "summary": [], "topics": [], **{k: [] for k in LISTS}}
     for p in parts:
         out["title"] = out["title"] or clean_title(p.get("title"))
         out["description"] = out["description"] or clean_description(p.get("description"))
@@ -266,6 +276,81 @@ def merge_results(parts):
     return out
 
 
+def _topic_seconds(value):
+    match = _CLOCK.fullmatch(str(value or "").strip())
+    return int(match[1]) * 3600 + int(match[2]) * 60 + int(match[3]) if match else None
+
+
+def _topics_from_parts(parts, chunks):
+    """Keep only grounded topic intervals: both clocks exist and the quoted words occur in the chunk."""
+    topics = []
+    for part, chunk in zip(parts, chunks):
+        clocks = {h * 3600 + m * 60 + s for h, m, s in
+                  (tuple(map(int, stamp.split(":"))) for stamp in _TOPIC_TIME.findall(chunk))}
+        normalized_chunk = _norm(chunk).replace("ё", "е")
+        speakers = set(_SPEAKER.findall(chunk))
+        first_lines = {}
+        for line in chunk.splitlines():
+            match = _LINE.match(line)
+            if match:
+                first_lines.setdefault(_topic_seconds(match[1]), match[2])
+        if not clocks:
+            continue
+        for item in part.get("topics") or []:
+            if not isinstance(item, dict):
+                continue
+            start, end = _topic_seconds(item.get("start")), _topic_seconds(item.get("end"))
+            title = clean_title(item.get("title"), limit=80)
+            summary = clean_description(item.get("summary"), limit=240)
+            if start not in clocks or end not in clocks or end <= start or not title or not summary:
+                continue
+            evidence = item.get("evidence")
+            if evidence:
+                evidence = _topic_quote(evidence, normalized_chunk, speakers)
+                if not evidence:
+                    continue              # цитата не из расшифровки: тема могла быть выдумана
+            else:
+                # Модель не прислала цитату — показываем начало реплики, с которой тема начинается.
+                evidence = " ".join(first_lines.get(start, "").split()[:TOPIC_QUOTE_WORDS])
+                if not evidence:
+                    continue
+            topics.append({"start": start, "end": end, "title": title, "summary": summary,
+                           "evidence": evidence[:240]})
+    topics.sort(key=lambda item: (item["start"], item["end"]))
+    clean = []
+    for topic in topics:
+        touches = clean and topic["start"] <= clean[-1]["end"]
+        same = touches and _norm(clean[-1]["title"]) == _norm(topic["title"])
+        if same or touches and topic["end"] - topic["start"] < SHORT_TOPIC:
+            # Короткие обрывки присоединяются к предыдущей теме, чтобы список не дробился.
+            previous = clean[-1]
+            previous["end"] = max(previous["end"], topic["end"])
+            if same and len(topic["summary"]) > len(previous["summary"]):
+                previous["summary"] = topic["summary"]
+        else:
+            if touches and clean[-1]["start"] < topic["start"]:
+                clean[-1]["end"] = topic["start"]    # части расшифровки перекрываются: темы не налезают
+            clean.append(topic)
+    return clean
+
+
+def _topic_quote(value, normalized_chunk, speakers=()):
+    """Дословная цитата из части: без метки времени и говорящего, не длиннее TOPIC_QUOTE_WORDS слов."""
+    text = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", re.sub(r"\s+", " ", str(value or "")).strip())
+    for speaker in speakers:
+        if text.startswith(speaker + ":"):
+            text = text[len(speaker) + 1:].strip()
+            break
+    words = text.split()
+    for size in range(min(len(words), TOPIC_QUOTE_WORDS), 0, -1):
+        for first in range(len(words) - size + 1):
+            quote = " ".join(words[first:first + size])
+            normalized = _norm(quote).replace("ё", "е")
+            if len(normalized) >= 12 and f" {normalized} " in f" {normalized_chunk} ":
+                return quote.strip(" ,;:—-")
+    return ""
+
+
 def analyze_transcript(transcript, llm, cancel_event=None, progress=None):
     """Итоги встречи. llm(system, user) -> dict. Для длинных текстов — по частям и общее резюме."""
     chunks = split_transcript(transcript)
@@ -280,6 +365,7 @@ def analyze_transcript(transcript, llm, cancel_event=None, progress=None):
         if progress:
             progress((i + 1) / len(chunks))
     merged = merge_results(parts)
+    merged["topics"] = _topics_from_parts(parts, chunks)
     if len(chunks) > 1:
         bullets = [f"Часть {i + 1}: " + " ".join(map(str, p.get("summary") or [])) for i, p in enumerate(parts)]
         try:

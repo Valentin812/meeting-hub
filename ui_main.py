@@ -336,6 +336,27 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
             doc.tag_bind("task_link", "<ButtonRelease-1>", self._open_task_source)
             doc.tag_bind("task_link", "<Enter>", lambda e: e.widget.configure(cursor="hand2"))
             doc.tag_bind("task_link", "<Leave>", lambda e: e.widget.configure(cursor=""))
+        self.topics_tab = ttk.Frame(self.detail_nb, padding=(8, 8, 8, 0))
+        self.detail_nb.add(self.topics_tab, text="Темы")
+        self.topic_tree = ttk.Treeview(self.topics_tab, columns=("time", "topic", "summary"), show="headings",
+                                       selectmode="browse", height=7)
+        self.topic_tree.heading("time", text="Время")
+        self.topic_tree.heading("topic", text="Тема")
+        self.topic_tree.heading("summary", text="О чём говорили")
+        self.topic_tree.column("time", width=104, minwidth=92, stretch=False, anchor="w")
+        self.topic_tree.column("topic", width=160, minwidth=110, stretch=False, anchor="w")
+        self.topic_tree.column("summary", width=280, minwidth=150, stretch=True, anchor="w")
+        self.topic_tree.pack(fill="both", expand=True)
+        self.topic_tree.bind("<<TreeviewSelect>>", self._topic_selected)
+        self.topic_tree.bind("<Double-1>", lambda _e: self._play_topic())
+        self.topic_tree.bind("<Return>", lambda _e: self._play_topic())
+        topic_actions = ttk.Frame(self.topics_tab)
+        topic_actions.pack(fill="x", pady=(6, 0))
+        self.topic_evidence = ttk.Label(topic_actions, style="Small.TLabel", wraplength=430, justify="left")
+        self.topic_evidence.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.topic_play_btn = ttk.Button(topic_actions, text="Слушать фрагмент", command=self._play_topic)
+        self.topic_play_btn.pack(side="right")
+        self.topic_items = []
         self._tr_match = None
         self._tr_search_pending = False
         self.tr_text = self._text_tab(self.detail_nb, "Расшифровка", self._highlight_visible)
@@ -353,7 +374,8 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         self.build_voices_tab(self.detail_nb)
         self._set_meeting_images()
         self.build_chat_tab(self.detail_nb)
-        for control in (self.play_btn, self.speed_btn, self.p_scale, self.tr_text, self.sum_text, self.task_text, self.chat_log,
+        for control in (self.play_btn, self.speed_btn, self.p_scale, self.tr_text, self.sum_text, self.task_text,
+                        self.topic_tree, self.chat_log,
                         self.records_tree.canvas, self.detail_nb):
             control.bind("<Left>", self._player_step)
             control.bind("<Right>", self._player_step)
@@ -748,6 +770,7 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
         tasks = [t for t in (result or {}).get("tasks") or [] if isinstance(t, dict)]
         transcript = read_json(tr_json) if tr_version else None
         segments = (transcript or {}).get("segments") or []
+        self._render_topics((result or {}).get("topics") or [])
         self._prepare_transcript(segments, has_audio)
         self._task_targets = self._locate_tasks(wav, (summary_version, tr_version), tasks, segments)
         linked = list(zip(tasks, self._task_targets))
@@ -1090,6 +1113,51 @@ class MainWindow(VoicesUI, ChatUI, AiSetupUI):
                 self._word_starts[i] = s["word_starts"]
         if not self.tr_text.winfo_ismapped() and self.tr_text.compare("end-1c", ">", "1.0"):
             self._write(self.tr_text, [])
+
+    def _render_topics(self, topics):
+        children = self.topic_tree.get_children()
+        if children:
+            self.topic_tree.delete(*children)
+        self.topic_items = []
+        for item in topics:
+            if not isinstance(item, dict):
+                continue
+            try:
+                start, end = float(item["start"]), float(item["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if start < 0 or end <= start or not item.get("title"):
+                continue
+            self.topic_items.append(item)
+            self.topic_tree.insert("", "end", iid=str(len(self.topic_items) - 1),
+                                   values=(f"{self._clock(start)}–{self._clock(end)}",
+                                           str(item["title"]), str(item.get("summary") or "")))
+        if self.topic_items:
+            self.topic_tree.selection_set("0")
+            self._topic_selected()
+            self.topic_play_btn.state(["!disabled"])
+        else:
+            self.topic_evidence.config(
+                text="Если итоги старые, выберите ⋯ → «Подготовить итоги заново», чтобы построить карту тем.")
+            self.topic_play_btn.state(["disabled"])
+
+    def _topic_selected(self, _event=None):
+        selected = self.topic_tree.selection()
+        if not selected:
+            return
+        item = self.topic_items[int(selected[0])]
+        evidence = item.get("evidence", "")
+        self.topic_evidence.config(text=f"Фраза из расшифровки: «{evidence}»" if evidence else "")
+        self.topic_play_btn.config(text=f"Слушать с {self._clock(item['start'])}")
+
+    def _play_topic(self):
+        selected = self.topic_tree.selection()
+        if not selected or self.selected is None:
+            return
+        item = self.topic_items[int(selected[0])]
+        self._ensure_transcript()
+        self.detail_nb.select(self.tr_text.master)
+        self.play_from(float(item["start"]))
 
     def _ensure_transcript(self):
         if self._transcript_pending is None:
