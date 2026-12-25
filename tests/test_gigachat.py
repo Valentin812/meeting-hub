@@ -34,6 +34,13 @@ class Giga(BaseHTTPRequestHandler):
             Giga.mode = "ok"
         if Giga.mode == "fail":
             return self._json(402, {"message": "Payment Required"})
+        if Giga.mode.startswith("drop"):                      # drop1: один обрыв соединения без ответа
+            left = int(Giga.mode[4:] or 99)
+            if left > 0:
+                Giga.mode = "drop" + str(left - 1) if left < 99 else Giga.mode
+                self.close_connection = True
+                return
+            Giga.mode = "ok"
         if Giga.mode.startswith("garbled"):                   # garbled1: один нечитаемый ответ, потом обычный
             left = int(Giga.mode[7:] or 99)
             if left > 0:
@@ -129,6 +136,19 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(gigachat.GigaError):
             self.client.complete([{"role": "user", "content": "hi"}])
         self.assertEqual(len(Giga.seen), 4)                     # 1 + 3 повтора
+
+    def test_dropped_connection_is_retried(self):
+        Giga.mode = "drop1"
+        text = self.client.complete([{"role": "user", "content": "hi"}])
+        self.assertIn("summary", text)
+        self.assertEqual(len(Giga.seen), 2)                     # обрыв и успешный повтор
+
+    def test_cancellation_prevents_cloud_request(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(gigachat.analyzer.Cancelled):
+            self.client.complete([{"role": "user", "content": "hi"}], cancel_event=cancel)
+        self.assertEqual(Giga.seen, [])
 
     def test_other_errors_not_retried(self):
         Giga.mode = "fail"
