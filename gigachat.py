@@ -21,7 +21,7 @@ MODELS = ("GigaChat-2-Pro", "GigaChat-2", "GigaChat-2-Max")
 DEFAULT_MODEL = MODELS[0]
 COOLDOWN_SEC = 600
 BAD_ANSWER_TRIES = 2      # попыток GigaChat, если ответ не читается как JSON
-RETRY_DELAYS = (3, 8, 20)           # секунды: при «слишком много запросов» ждём и повторяем, а не сдаёмся
+RETRY_DELAYS = (3, 8, 20)           # секунды между повторами при временном сбое
 _QUEUE = threading.Lock()           # одна генерация за раз: у бесплатного тарифа один поток
 
 
@@ -29,9 +29,8 @@ class GigaError(Exception):
     pass
 
 
-def _busy(error):
-    text = str(error).lower()
-    return "429" in text or "too many" in text or "503" in text or "слишком много" in text
+class RetryableGigaError(GigaError):
+    """Посредник временно недоступен или разорвал соединение до ответа."""
 
 
 class ProxyClient:
@@ -71,9 +70,12 @@ class ProxyClient:
                 body = json.loads(body).get("error") or body
             except (ValueError, AttributeError):
                 pass
-            raise GigaError(f"сервис ответил {e.code}: {body}")
+            error = RetryableGigaError if e.code in (429, 502, 503, 504) else GigaError
+            raise error(f"сервис ответил {e.code}: {body}") from e
         except OSError as e:
-            raise GigaError(f"нет связи с сервисом: {getattr(e, 'reason', e)}")
+            reason = getattr(e, "reason", e)
+            error = RetryableGigaError if isinstance(reason, (ConnectionError, TimeoutError)) else GigaError
+            raise error(f"нет связи с сервисом: {reason}") from e
 
     def check(self):
         with self._request() as r:
@@ -83,19 +85,20 @@ class ProxyClient:
         return f"Подключение работает: пропуск принят ({data.get('user', '')})."
 
     def _queued(self, call, cancel_event=None):
-        """Запросы идут по очереди; если сервис занят — ждём и повторяем несколько раз."""
+        """Запросы идут по очереди; при временном сбое повторяем запрос с задержкой."""
         with _QUEUE:
             for delay in (*self.retry_delays, None):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise analyzer.Cancelled("Запрос к GigaChat отменён.")
                 try:
                     return call()
-                except GigaError as e:
-                    if delay is None or not _busy(e):
+                except RetryableGigaError:
+                    if delay is None:
                         raise
-                    end = time.time() + delay
-                    while time.time() < end:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise
-                        time.sleep(0.2)
+                    if cancel_event is None:
+                        time.sleep(delay)
+                    elif cancel_event.wait(delay):
+                        raise analyzer.Cancelled("Запрос к GigaChat отменён.") from None
 
     @staticmethod
     def _payload(messages, model, stream, temperature):
@@ -229,6 +232,9 @@ class LlmRouter:
                     on_text(tail)
                 self.name = "gigachat"
                 return "".join(got)
+            except analyzer.Cancelled:
+                ok = False
+                raise
             except (GigaError, OSError) as e:
                 ok, error = False, str(e)
                 self._failed(error)

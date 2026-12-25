@@ -56,7 +56,7 @@ from meeting_detector import (MeetingDetector, DEFAULT_PATTERNS, DEFAULT_IGNORE_
                               suggest_pattern, strip_browser_suffix)
 from training_store import TrainingStore
 
-APP_VERSION = "7.45.29"
+APP_VERSION = "7.45.30"
 
 import support
 from support import app_dir, data_dir
